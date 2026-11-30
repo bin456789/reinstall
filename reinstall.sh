@@ -433,7 +433,8 @@ is_dns_valid() {
                 ;;
             esac
         else
-            [ "$empties" -eq 0 ] && [ "${#segs[@]}" -le 8 ] && return 0
+            # 无 :: 时必须恰好 8 段
+            [ "$empties" -eq 0 ] && [ "${#segs[@]}" -eq 8 ] && return 0
         fi
     fi
     return 1
@@ -1736,8 +1737,9 @@ Continue?
         if is_in_china; then
             cdimage_mirror=https://$cn_mirror/debian-cdimage
             # 云镜像必须从 cdimage 下载，镜像没有该目录时直接报错
+            # 用户自带 --img 时无需探测
             # 传统安装的 firmware 是可选项，不在 setos 阶段拦截
-            if [ -n "$mirror_custom" ] && is_use_cloud_image; then
+            if [ -n "$mirror_custom" ] && is_use_cloud_image && [ -z "$img" ]; then
                 is_url_alive "$cdimage_mirror/cloud/" ||
                     error_and_exit "镜像 $cn_mirror 未收录 debian 云镜像目录，请换一个镜像或去掉 --mirror"
             fi
@@ -5078,6 +5080,37 @@ EOF
                     fi
                 done
             fi
+EOF
+
+    # 用户指定主机名/DNS：alpine 安装流程不调用 basic_init，需单独处理
+    # 锚点是 trans.sh 中安装最终系统 dhcpcd 的那一行，此时 /os 已安装完成
+    insert_into_file $initrd_dir/trans.sh after 'chroot /os apk add dhcpcd' <<'EOF'
+    # 用户指定主机名
+    if [ -n "$hostname" ]; then
+        echo "$hostname" >/os/etc/hostname
+        if grep -q '^127\.0\.1\.1' /os/etc/hosts; then
+            sed -i "s/^127\.0\.1\.1.*/127.0.1.1 $hostname/" /os/etc/hosts
+        else
+            echo "127.0.1.1 $hostname" >>/os/etc/hosts
+        fi
+    fi
+
+    # 用户指定 DNS：ifupdown-ng 优先使用 dhcpcd，静态 DNS 须在 interface 块之前
+    if [ -n "$user_dns" ]; then
+        if [ -f /os/etc/dhcpcd.conf ]; then
+            { echo "static domain_name_servers=$(echo $user_dns)"; cat /os/etc/dhcpcd.conf; } >/os/etc/dhcpcd.conf.new &&
+                mv /os/etc/dhcpcd.conf.new /os/etc/dhcpcd.conf
+        fi
+        # 兼容使用 busybox udhcpc 的情况：禁止开机续租时重写 resolv.conf
+        mkdir -p /os/etc/udhcpc
+        grep -qx 'RESOLV_CONF="no"' /os/etc/udhcpc/udhcpc.conf 2>/dev/null ||
+            echo 'RESOLV_CONF="no"' >>/os/etc/udhcpc/udhcpc.conf
+        # 预置 resolv.conf，先删再写，避免它是软链接时写到安装环境
+        rm -f /os/etc/resolv.conf
+        for s in $user_dns; do
+            echo "nameserver $s" >>/os/etc/resolv.conf
+        done
+    fi
 EOF
 
     # 保存配置
