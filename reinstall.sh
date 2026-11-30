@@ -120,6 +120,8 @@ Usage: $reinstall_____ anolis      7|8|23
                        [--no-auto-drivers]         (only for iso installation)
 
                        For Linux Only:
+                       [--hostname    HOSTNAME]
+                       [--dns         DNS]        (comma or space separated, applies to install env and final system)
                        [--no-cloud-kernel]         (only for Debian/Ubuntu/Alpine/openSUSE)
 
        Manual:         https://github.com/bin456789/reinstall
@@ -369,6 +371,77 @@ is_digit() {
 
 is_port_valid() {
     is_digit "$1" && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+}
+
+# RFC 1123：每段 1-63 字符，字母数字开头结尾，中间可连字符
+# Linux 主机名上限为 HOST_NAME_MAX=64 字节，超长会设置失败
+is_hostname_valid() {
+    [[ "$1" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$ ]] &&
+        [ "${#1}" -le 64 ]
+}
+
+is_dns_valid() {
+    # IPv4
+    if [[ "$1" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+        local n
+        for n in ${1//./ }; do
+            if [ "$n" -gt 255 ] || [[ "$n" == 0[0-9]* ]]; then
+                return 1
+            fi
+        done
+        return 0
+    fi
+    # IPv6（宽松：只允许十六进制和冒号，至多一个 ::，每段 1-4 位十六进制，总段数 ≤8/9）
+    if [[ "$1" =~ ^[0-9a-fA-F:]{2,45}$ ]] && [[ "$1" != *::*::* ]] && [[ "$1" != *:::* ]]; then
+        local IFS=:
+        local -a segs
+        local seg
+        local has_colon2=false
+        [[ "$1" == *::* ]] && has_colon2=true
+        # 无 :: 时首尾不允许出现冒号
+        if ! $has_colon2 && [[ "$1" == :* || "$1" == *: ]]; then
+            return 1
+        fi
+        read -ra segs <<<"$1"
+        local empties=0
+        for seg in "${segs[@]}"; do
+            if [ -z "$seg" ]; then
+                empties=$((empties + 1))
+                continue
+            fi
+            [[ "$seg" =~ ^[0-9a-fA-F]{1,4}$ ]] || return 1
+        done
+        # bash read 的空段行为：中间 :: 产生 1 个空段，开头 :: 产生 2 个，结尾 :: 被丢弃
+        if $has_colon2; then
+            case "$1" in
+            ::*)
+                # 开头 ::
+                [ "$empties" -eq 1 ] || [ "$empties" -eq 2 ] && [ "${#segs[@]}" -le 9 ] && return 0
+                ;;
+            *::)
+                # 结尾 ::（read 保留一个尾部空段）
+                { [ "$empties" -eq 0 ] || [ "$empties" -eq 1 ]; } && [ "${#segs[@]}" -le 9 ] && return 0
+                ;;
+            *)
+                # 中间 ::
+                [ "$empties" -eq 1 ] && [ "${#segs[@]}" -le 9 ] && return 0
+                ;;
+            esac
+        else
+            [ "$empties" -eq 0 ] && [ "${#segs[@]}" -le 8 ] && return 0
+        fi
+    fi
+    return 1
+}
+
+# DNS 可用性探测：优先真实查询，退回 TCP 53 连接（所有 DNS 服务器必须支持 TCP）
+# 不用 nslookup：部分平台失败时退出码为 0，会误判
+is_dns_alive() {
+    local server=$1
+    if is_have_cmd dig; then
+        timeout 8 dig +time=3 +tries=1 "@$server" qq.com A +short >/dev/null 2>&1 && return 0
+    fi
+    timeout 8 bash -c "exec 3<>/dev/tcp/$server/53" 2>/dev/null
 }
 
 get_host_by_url() {
@@ -1685,8 +1758,9 @@ Continue?
             :
         else
             # 传统安装
+            # 变量名不能叫 hostname，会覆盖用户 --hostname 参数
             if is_in_china; then
-                hostname=mirror.nju.edu.cn
+                kali_hostname=mirror.nju.edu.cn
             else
                 # http.kali.org (geoip 重定向) 到 kali.download (cf) 或最近的站点
                 # 文档还说 which is guaranteed to be up-to-date
@@ -1694,18 +1768,18 @@ Continue?
                 # 因此这里用 kali.download (cf)
                 # https://www.kali.org/docs/community/kali-linux-mirrors/
                 # https://www.kali.org/docs/general-use/kali-apt-sources/
-                hostname=kali.download
+                kali_hostname=kali.download
             fi
             codename=kali-$releasever
-            mirror=http://$hostname/kali/dists/$codename/main/installer-$basearch_alt/current/images/netboot/debian-installer/$basearch_alt
+            mirror=http://$kali_hostname/kali/dists/$codename/main/installer-$basearch_alt/current/images/netboot/debian-installer/$basearch_alt
 
             is_virt && flavour=-cloud || flavour=
 
             set_osvar vmlinuz "$mirror/linux"
             set_osvar initrd "$mirror/initrd.gz"
             set_osvar ks "$confhome/debian.cfg"
-            set_osvar deb_mirror "$hostname/kali"
-            set_osvar udeb_mirror "$hostname/kali"
+            set_osvar deb_mirror "$kali_hostname/kali"
+            set_osvar udeb_mirror "$kali_hostname/kali"
             set_osvar codename "$codename"
             set_osvar kernel "linux-image$flavour-$basearch_alt"
             # 缺少 firmware 下载
@@ -3767,7 +3841,7 @@ build_extra_cmdline() {
     for key in confhome hold force_boot_mode force_cn cloud_image no_cloud_kernel main_disk \
         force_old_windows_setup no_auto_drivers no_lockout_threshold \
         elts deb_mirror \
-        username ssh_port rdp_port web_port web_path allow_ping; do
+        username ssh_port rdp_port web_port web_path allow_ping hostname dns; do
         value=${!key}
         if [ -n "$value" ]; then
             is_need_quote "$value" &&
@@ -4006,6 +4080,56 @@ mod_initrd_debian_kali() {
     postinst=var/lib/dpkg/info/netcfg.postinst
     get_function_content netcfg >$postinst
     get_ip_conf_cmd | insert_into_file $postinst after ": get_ip_conf_cmd"
+
+    # 用户指定主机名：写入安装器环境的 /etc/hostname 和 /etc/hosts
+    # base-installer.d/40netcfg 会把它们复制到新系统（netcfg.postinst 被本脚本替换，自身不写主机名）
+    if [ -n "$hostname" ]; then
+        insert_into_file $postinst after ': get_ip_conf_cmd' <<EOF
+echo '$hostname' >/etc/hostname
+if [ -f /etc/hosts ]; then
+    grep -q '^127\.0\.1\.1' /etc/hosts &&
+        sed -i "s/^127\.0\.1\.1.*/127.0.1.1 $hostname/" /etc/hosts ||
+        echo "127.0.1.1 $hostname" >>/etc/hosts
+fi
+EOF
+    fi
+    # 用户指定 DNS：trans.sh 在 d-i 中被提前 exit，写不到最终系统，
+    # 因此追加到 base-installer.d/40netcfg（它会把 /etc/hostname 等复制到 /target，确认会执行）
+    if [ -n "$dns" ]; then
+        v4_dns=
+        v6_dns=
+        for s in $dns; do
+            case "$s" in
+            *:*) v6_dns+=" $s" ;;
+            *) v4_dns+=" $s" ;;
+            esac
+        done
+        dns_line=$(echo $v4_dns $v6_dns)
+        dns_comma=$(echo $dns_line | tr ' ' ',')
+        netcfg_hook=$initrd_dir/usr/lib/base-installer.d/40netcfg
+        if [ -f $netcfg_hook ]; then
+            cat >>$netcfg_hook <<EOF
+
+# 写入最终系统的 DNS（--dns）
+# debian 13+ / kali 用 dhcpcd-base，全局静态 DNS 须在 interface 块之前
+if [ -f /target/etc/dhcpcd.conf ] && ! grep -q '^static domain_name_servers=' /target/etc/dhcpcd.conf; then
+    { echo "static domain_name_servers=$dns_line"; cat /target/etc/dhcpcd.conf; } >/target/etc/dhcpcd.conf.new &&
+        mv /target/etc/dhcpcd.conf.new /target/etc/dhcpcd.conf
+fi
+# debian <=12 用 isc-dhcp-client
+if [ -f /target/etc/dhcp/dhclient.conf ] && ! grep -q '^supersede domain-name-servers' /target/etc/dhcp/dhclient.conf; then
+    { echo "supersede domain-name-servers $dns_comma;"; cat /target/etc/dhcp/dhclient.conf; } >/target/etc/dhcp/dhclient.conf.new &&
+        mv /target/etc/dhcp/dhclient.conf.new /target/etc/dhcp/dhclient.conf
+fi
+rm -f /target/etc/resolv.conf
+{
+    for s in $dns_line; do
+        echo "nameserver \$s"
+    done
+} >/target/etc/resolv.conf
+EOF
+        fi
+    fi
     # cat $postinst
 
     # hack 4
@@ -4492,6 +4616,14 @@ build_ip_cmdline() {
         local ipv6_dns2='2001:4860:4860::8888'
     fi
 
+    # 用户指定 DNS
+    if [ -n "$dns" ]; then
+        ipv4_dns1=$(for s in $dns; do case "$s" in *:*) ;; *) echo "$s";; esac; done | sed -n 1p)
+        ipv4_dns2=$(for s in $dns; do case "$s" in *:*) ;; *) echo "$s";; esac; done | sed -n 2p)
+        ipv6_dns1=$(for s in $dns; do case "$s" in *:*) echo "$s";; esac; done | sed -n 1p)
+        ipv6_dns2=$(for s in $dns; do case "$s" in *:*) echo "$s";; esac; done | sed -n 2p)
+    fi
+
     # https://docs.siderolabs.com/talos/v1.14/reference/kernel#ip
     # https://www.kernel.org/doc/Documentation/filesystems/nfs/nfsroot.txt
     # 不从 /etc/resolv.conf 获取 DNS，因为它们可能指向 127.0.0.53，例如 networkd
@@ -4522,13 +4654,13 @@ get_ip_conf_cmd() {
 
     sh=/initrd-network.sh
     if is_found_ipv4_netconf && is_found_ipv6_netconf && [ "$ipv4_mac" = "$ipv6_mac" ]; then
-        echo "'$sh' '$ipv4_mac' '$ipv4_addr' '$ipv4_gateway' '$ipv6_addr' '$ipv6_gateway' '$is_in_china' '$ipv6_extra_addrs'"
+        echo "'$sh' '$ipv4_mac' '$ipv4_addr' '$ipv4_gateway' '$ipv6_addr' '$ipv6_gateway' '$is_in_china' '$ipv6_extra_addrs' '$dns'"
     else
         if is_found_ipv4_netconf; then
-            echo "'$sh' '$ipv4_mac' '$ipv4_addr' '$ipv4_gateway' '' '' '$is_in_china' ''"
+            echo "'$sh' '$ipv4_mac' '$ipv4_addr' '$ipv4_gateway' '' '' '$is_in_china' '' '$dns'"
         fi
         if is_found_ipv6_netconf; then
-            echo "'$sh' '$ipv6_mac' '' '' '$ipv6_addr' '$ipv6_gateway' '$is_in_china' '$ipv6_extra_addrs'"
+            echo "'$sh' '$ipv6_mac' '' '' '$ipv6_addr' '$ipv6_gateway' '$is_in_china' '$ipv6_extra_addrs' '$dns'"
         fi
     fi
 }
@@ -4685,6 +4817,34 @@ This script is outdated, please download reinstall.sh again.
     curl -Lo $initrd_dir/initrd-network.sh $confhome/initrd-network.sh
     chmod a+x $initrd_dir/trans.sh $initrd_dir/initrd-network.sh
 
+    # 用户指定 DNS：作为第 8 个参数传给 initrd-network.sh
+    insert_into_file $initrd_dir/initrd-network.sh after 'ipv6_extra_addrs=\$7' <<'EOF'
+dns=$8
+EOF
+    # DHCP 结束后用用户 DNS 覆盖 /etc/resolv.conf，并强制 should_add_*_static_dns
+    # 让 trans.sh 生成最终系统网络配置时也使用用户 DNS
+    insert_into_file $initrd_dir/initrd-network.sh before '# 传参给 trans\.start' <<'EOF'
+# 用户指定 DNS 时覆盖 DHCP 获取的 DNS
+if [ -n "$dns" ]; then
+    log "Using user-specified DNS"
+    should_add_ipv4_static_dns=false
+    should_add_ipv6_static_dns=false
+    : >/etc/resolv.conf
+    for s in $dns; do
+        echo "nameserver $s" >>/etc/resolv.conf
+        case "$s" in
+        *:*) should_add_ipv6_static_dns=true ;;
+        *) should_add_ipv4_static_dns=true ;;
+        esac
+    done
+fi
+EOF
+
+    # trans.sh 内部有 for dns in ... 循环会覆盖全局 dns，先保存用户 DNS
+    insert_into_file $initrd_dir/trans.sh after '^extract_env_from_cmdline$' <<'EOF'
+user_dns=$dns
+EOF
+
     # security 源也改用南京大学镜像
     insert_into_file $initrd_dir/trans.sh after 'Modify Ubuntu' <<'EOF'
         if is_in_china; then
@@ -4699,9 +4859,124 @@ EOF
                 for file in $os_dir/etc/apt/mirrors/debian-security.list \
                     $os_dir/etc/apt/sources.list $os_dir/etc/apt/sources.list.d/debian.sources; do
                     if [ -f "$file" ]; then
-                        sed -i 's|security\.debian\.org/debian-security|mirror.nju.edu.cn/debian-security|' "$file"
+                        # 旧地址 security.debian.org 和 debian 12 云镜像用的 deb.debian.org 都要换
+                        sed -i -e 's|security\.debian\.org/debian-security|mirror.nju.edu.cn/debian-security|' \
+                            -e 's|deb\.debian\.org/debian-security|mirror.nju.edu.cn/debian-security|' "$file"
                     fi
                 done
+EOF
+
+    # 用户指定主机名：basic_init 覆盖 alpine 安装、云镜像修改、arch 系安装等所有走该函数的路径
+    insert_into_file $initrd_dir/trans.sh after '^basic_init\(\) \{' <<'EOF'
+    # 用户指定主机名
+    if [ -n "$hostname" ]; then
+        echo "$hostname" >"$1"/etc/hostname
+        is_file_or_link "$1"/etc/hosts &&
+            sed -i "s/^127\.0\.1\.1.*/127.0.1.1 $hostname/" "$1"/etc/hosts || true
+    fi
+EOF
+
+    # 用户指定 DNS：trans 会删除 resolvconf，ifupdown 的 dns-nameservers 是死配置，
+    # 且 dhcpcd(debian 13+/kali)/dhclient(debian ≤12) 开机时用 DHCP 的 DNS 覆盖 resolv.conf，
+    # 因此让 DHCP 客户端固定使用用户 DNS
+    insert_into_file $initrd_dir/trans.sh before 'keep_now_resolv_conf \$os_dir' <<'EOF'
+    # 用户指定 DNS
+    if [ -n "$user_dns" ]; then
+        v4_dns=
+        v6_dns=
+        for s in $user_dns; do
+            case "$s" in
+            *:*) v6_dns="$v6_dns $s" ;;
+            *) v4_dns="$v4_dns $s" ;;
+            esac
+        done
+        dns_line=$(echo $v4_dns $v6_dns)
+        # debian 13+ / kali 用 dhcpcd-base，写全局静态 DNS（须在 interface 块之前）
+        if is_file_or_link $os_dir/etc/dhcpcd.conf; then
+            { echo "static domain_name_servers=$dns_line"; cat $os_dir/etc/dhcpcd.conf; } >$os_dir/etc/dhcpcd.conf.new &&
+                mv $os_dir/etc/dhcpcd.conf.new $os_dir/etc/dhcpcd.conf
+        fi
+        # debian ≤12 用 isc-dhcp-client
+        if is_file_or_link $os_dir/etc/dhcp/dhclient.conf; then
+            dns_comma=$(echo $dns_line | tr ' ' ',')
+            { echo "supersede domain-name-servers $dns_comma;"; cat $os_dir/etc/dhcp/dhclient.conf; } >$os_dir/etc/dhcp/dhclient.conf.new &&
+                mv $os_dir/etc/dhcp/dhclient.conf.new $os_dir/etc/dhcp/dhclient.conf
+        fi
+    fi
+EOF
+
+    # 用户指定 DNS：ubuntu 云镜像用 netplan + systemd-resolved
+    # 直接改 50-cloud-init.yaml 的接口段：开机 fix-eth-name 只改网卡名，不会丢这段配置
+    # 不能单独写 99 文件：网卡从 eth0 改名后，两个 unit 同时匹配，主配置字典序更靠前会覆盖它
+    insert_into_file $initrd_dir/trans.sh before 'rm -rf \$os_dir/net\.cfg$' <<'EOF'
+        # 用户指定 DNS：关闭 DHCP 下发的 DNS
+        if [ -n "$user_dns" ]; then
+            has_v4=false
+            has_v6=false
+            for s in $user_dns; do
+                case "$s" in
+                *:*) has_v6=true ;;
+                *) has_v4=true ;;
+                esac
+            done
+            netplan_file=$os_dir/etc/netplan/50-cloud-init.yaml
+            if [ -f "$netplan_file" ]; then
+                awk -v has_v4="$has_v4" -v has_v6="$has_v6" '
+                {
+                    print
+                    match($0, /^[[:space:]]*/)
+                    ind = substr($0, 1, RLENGTH)
+                    if (has_v4 == "true" && $0 ~ /^[[:space:]]*dhcp4:[[:space:]]*(true|yes)[[:space:]]*$/) {
+                        print ind "dhcp4-overrides:"
+                        print ind "    use-dns: false"
+                    }
+                    if (has_v6 == "true" && $0 ~ /^[[:space:]]*dhcp6:[[:space:]]*(true|yes)[[:space:]]*$/) {
+                        print ind "dhcp6-overrides:"
+                        print ind "    use-dns: false"
+                    }
+                }
+                ' "$netplan_file" >"$netplan_file.tmp" &&
+                    mv "$netplan_file.tmp" "$netplan_file"
+            fi
+        fi
+EOF
+
+    # 用户指定 DNS：el9+/fedora/opensuse 用 NetworkManager，需忽略 DHCP 下发的 DNS
+    insert_into_file $initrd_dir/trans.sh after 'del_head_empty_lines_inplace /out/etc/NetworkManager/system-connections/cloud-init-eth*.nmconnection' -F <<'EOF'
+
+    # 用户指定 DNS：不再合并 DHCP 下发的 DNS
+    if [ -n "$user_dns" ]; then
+        has_v4=false
+        has_v6=false
+        for s in $user_dns; do
+            case "$s" in
+            *:*) has_v6=true ;;
+            *) has_v4=true ;;
+            esac
+        done
+        for f in /out/etc/NetworkManager/system-connections/*.nmconnection; do
+            [ -f "$f" ] || continue
+            if $has_v4; then
+                sed -i '/^\[ipv4\]$/a ignore-auto-dns=true' "$f"
+            fi
+            if $has_v6; then
+                sed -i '/^\[ipv6\]$/a ignore-auto-dns=true' "$f"
+            fi
+        done
+    fi
+EOF
+
+    # 用户指定 DNS：el7/8 用 sysconfig，需关闭 PEERDNS
+    insert_into_file $initrd_dir/trans.sh after "sed -i -e '/^IPV[46]_FAILURE_FATAL=/d' -e '/^#/d' \$os_dir/etc/sysconfig/network-scripts/ifcfg-*" -F <<'EOF'
+            if [ -n "$user_dns" ]; then
+                for file in "$os_dir/etc/sysconfig/network-scripts/ifcfg-"*; do
+                    [ -f "$file" ] || continue
+                    if grep -q '^DNS[0-9]*=' "$file"; then
+                        sed -i '/^PEERDNS=/d' "$file"
+                        sed -i '1i PEERDNS=no' "$file"
+                    fi
+                done
+            fi
 EOF
 
     # 保存配置
@@ -5161,6 +5436,8 @@ get_long_opts_linux() {
 user:|username:
 passwd:|password:
 ssh-key:|public-key:
+hostname:
+dns:
 ssh-port:
 web-port:|http-port:
 frpc-conf:|frpc-config:
@@ -5560,6 +5837,26 @@ EOF
     --web-port | --http-port)
         is_port_valid $2 || error_and_exit "Invalid $1 value: $2"
         web_port=$2
+        shift 2
+        ;;
+    --hostname)
+        [ -n "$2" ] || error_and_exit "Need value for $1"
+        hostname=$(printf "%s" "$2" | trim)
+        is_hostname_valid "$hostname" || error_and_exit "Invalid $1 value: $2"
+        shift 2
+        ;;
+    --dns)
+        [ -n "$2" ] || error_and_exit "Need value for $1"
+        dns=$(printf "%s" "$2" | tr ',' ' ' | trim)
+        [ -n "$dns" ] || error_and_exit "Invalid $1 value: $2"
+        for s in $dns; do
+            is_dns_valid "$s" || error_and_exit "Invalid $1 value: $2"
+        done
+        # 探测 DNS 是否真的可用
+        for s in $dns; do
+            is_dns_alive "$s" ||
+                error_and_exit "DNS server not reachable: $s (指定的 DNS 无法连接)"
+        done
         shift 2
         ;;
     --add-driver)
@@ -6064,6 +6361,12 @@ else
         echo "Password: $password"
     fi
     echo "SSH Port: $ssh_port"
+    if [ -n "$hostname" ]; then
+        echo "Hostname: $hostname"
+    fi
+    if [ -n "$dns" ]; then
+        echo "DNS: $(echo $dns | tr ' ' ',')"
+    fi
     echo "WEB: $(get_http_log_url) (During installation only)"
 fi
 
