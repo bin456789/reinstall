@@ -4180,11 +4180,14 @@ EOF
         v6_dns=
         for s in $dns; do
             case "$s" in
-            *:*) v6_dns+=" $s" ;;
-            *) v4_dns+=" $s" ;;
+            *:*) v6_dns="${v6_dns:+$v6_dns }$s" ;;
+            *) v4_dns="${v4_dns:+$v4_dns }$s" ;;
             esac
         done
-        dns_line=$(echo $v4_dns $v6_dns)
+        dns_line=$v4_dns
+        if [ -n "$v6_dns" ]; then
+            dns_line="${dns_line:+$dns_line }$v6_dns"
+        fi
         dns_comma=$(echo $dns_line | tr ' ' ',')
         netcfg_hook=$initrd_dir/usr/lib/base-installer.d/40netcfg
         if [ -f $netcfg_hook ]; then
@@ -4970,11 +4973,14 @@ EOF
         v6_dns=
         for s in $user_dns; do
             case "$s" in
-            *:*) v6_dns="$v6_dns $s" ;;
-            *) v4_dns="$v4_dns $s" ;;
+            *:*) v6_dns="${v6_dns:+$v6_dns }$s" ;;
+            *) v4_dns="${v4_dns:+$v4_dns }$s" ;;
             esac
         done
-        dns_line=$(echo $v4_dns $v6_dns)
+        dns_line=$v4_dns
+        if [ -n "$v6_dns" ]; then
+            dns_line="${dns_line:+$dns_line }$v6_dns"
+        fi
         # debian 13+ / kali 用 dhcpcd-base，写全局静态 DNS（须在 interface 块之前）
         if is_file_or_link $os_dir/etc/dhcpcd.conf; then
             { echo "static domain_name_servers=$dns_line"; cat $os_dir/etc/dhcpcd.conf; } >$os_dir/etc/dhcpcd.conf.new &&
@@ -5098,7 +5104,7 @@ EOF
     # 用户指定 DNS：ifupdown-ng 优先使用 dhcpcd，静态 DNS 须在 interface 块之前
     if [ -n "$user_dns" ]; then
         if [ -f /os/etc/dhcpcd.conf ]; then
-            { echo "static domain_name_servers=$(echo $user_dns)"; cat /os/etc/dhcpcd.conf; } >/os/etc/dhcpcd.conf.new &&
+            { echo "static domain_name_servers=$user_dns"; cat /os/etc/dhcpcd.conf; } >/os/etc/dhcpcd.conf.new &&
                 mv /os/etc/dhcpcd.conf.new /os/etc/dhcpcd.conf
         fi
         # 兼容使用 busybox udhcpc 的情况：禁止开机续租时重写 resolv.conf
