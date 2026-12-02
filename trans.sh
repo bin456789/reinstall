@@ -2398,18 +2398,26 @@ apply_user_dns_for_dhcp_client() {
     local os_dir=$1
     [ -n "$user_dns" ] || return 0
     # debian 13+ / kali / alpine 用 dhcpcd，全局静态 DNS 须在 interface 块之前
-    if [ -f "$os_dir/etc/dhcpcd.conf" ] &&
-        ! grep -q '^static domain_name_servers=' "$os_dir/etc/dhcpcd.conf"; then
-        { echo "static domain_name_servers=$user_dns"; cat "$os_dir/etc/dhcpcd.conf"; } >"$os_dir/etc/dhcpcd.conf.new" &&
-            mv "$os_dir/etc/dhcpcd.conf.new" "$os_dir/etc/dhcpcd.conf"
+    if [ -f "$os_dir/etc/dhcpcd.conf" ]; then
+        if grep -q '^static domain_name_servers=' "$os_dir/etc/dhcpcd.conf"; then
+            # 镜像自带静态 DNS 时，以用户指定的值为准
+            sed -i "s/^static domain_name_servers=.*/static domain_name_servers=$user_dns/" "$os_dir/etc/dhcpcd.conf"
+        else
+            { echo "static domain_name_servers=$user_dns"; cat "$os_dir/etc/dhcpcd.conf"; } >"$os_dir/etc/dhcpcd.conf.new" &&
+                mv "$os_dir/etc/dhcpcd.conf.new" "$os_dir/etc/dhcpcd.conf"
+        fi
     fi
     # debian ≤12 用 isc-dhcp-client
-    if [ -f "$os_dir/etc/dhcp/dhclient.conf" ] &&
-        ! grep -q '^supersede domain-name-servers' "$os_dir/etc/dhcp/dhclient.conf"; then
+    if [ -f "$os_dir/etc/dhcp/dhclient.conf" ]; then
         local dns_comma
         dns_comma=$(echo $user_dns | tr ' ' ',')
-        { echo "supersede domain-name-servers $dns_comma;"; cat "$os_dir/etc/dhcp/dhclient.conf"; } >"$os_dir/etc/dhcp/dhclient.conf.new" &&
-            mv "$os_dir/etc/dhcp/dhclient.conf.new" "$os_dir/etc/dhcp/dhclient.conf"
+        if grep -q '^supersede domain-name-servers' "$os_dir/etc/dhcp/dhclient.conf"; then
+            # 镜像自带 supersede 时，以用户指定的值为准
+            sed -i "s/^supersede domain-name-servers .*/supersede domain-name-servers $dns_comma;/" "$os_dir/etc/dhcp/dhclient.conf"
+        else
+            { echo "supersede domain-name-servers $dns_comma;"; cat "$os_dir/etc/dhcp/dhclient.conf"; } >"$os_dir/etc/dhcp/dhclient.conf.new" &&
+                mv "$os_dir/etc/dhcp/dhclient.conf.new" "$os_dir/etc/dhcp/dhclient.conf"
+        fi
     fi
 }
 
@@ -5993,18 +6001,11 @@ EOF
         # 开机 fix-eth-name 只改网卡名，不会丢这段配置
         # 不能单独写 99 文件：网卡从 eth0 改名后，两个 unit 同时匹配，主配置字典序更靠前会覆盖它
         if [ -n "$user_dns" ]; then
-            has_v4=false
-            has_v6=false
-            for s in $user_dns; do
-                case "$s" in
-                *:*) has_v6=true ;;
-                *) has_v4=true ;;
-                esac
-            done
             netplan_file=$os_dir/etc/netplan/50-cloud-init.yaml
             if [ -f "$netplan_file" ]; then
                 # 第一遍检查已有 key，避免重复；第二遍按需插入 overrides 和 nameservers
-                awk -v ns="$user_dns" -v has_v4="$has_v4" -v has_v6="$has_v6" '
+                # 双栈接口的两个 overrides 必须写同样的 key，因此不看用户 DNS 的地址族
+                awk -v ns="$user_dns" '
                 FNR == NR {
                     if ($0 ~ /^[[:space:]]*nameservers:[[:space:]]*$/) has_ns = 1
                     if ($0 ~ /^[[:space:]]*dhcp4-overrides:[[:space:]]*$/) has_ov4 = 1
@@ -6015,12 +6016,12 @@ EOF
                     print
                     match($0, /^[[:space:]]*/)
                     ind = substr($0, 1, RLENGTH)
-                    if (has_v4 == "true" && !has_ov4 &&
+                    if (!has_ov4 &&
                         $0 ~ /^[[:space:]]*dhcp4:[[:space:]]*(true|yes)[[:space:]]*$/) {
                         print ind "dhcp4-overrides:"
                         print ind "    use-dns: false"
                     }
-                    if (has_v6 == "true" && !has_ov6 &&
+                    if (!has_ov6 &&
                         $0 ~ /^[[:space:]]*dhcp6:[[:space:]]*(true|yes)[[:space:]]*$/) {
                         print ind "dhcp6-overrides:"
                         print ind "    use-dns: false"

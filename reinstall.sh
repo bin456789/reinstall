@@ -4648,11 +4648,19 @@ build_ip_cmdline() {
     fi
 
     # 用户指定 DNS
+    # 只覆盖用户提供的地址族，避免 IPv4-only 时把 IPv6 默认值清空
     if [ -n "$dns" ]; then
-        ipv4_dns1=$(for s in $dns; do case "$s" in *:*) ;; *) echo "$s";; esac; done | sed -n 1p)
-        ipv4_dns2=$(for s in $dns; do case "$s" in *:*) ;; *) echo "$s";; esac; done | sed -n 2p)
-        ipv6_dns1=$(for s in $dns; do case "$s" in *:*) echo "$s";; esac; done | sed -n 1p)
-        ipv6_dns2=$(for s in $dns; do case "$s" in *:*) echo "$s";; esac; done | sed -n 2p)
+        local dns_v4 dns_v6
+        dns_v4=$(for s in $dns; do case "$s" in *:*) ;; *) echo "$s";; esac; done)
+        dns_v6=$(for s in $dns; do case "$s" in *:*) echo "$s";; esac; done)
+        if [ -n "$dns_v4" ]; then
+            ipv4_dns1=$(echo "$dns_v4" | sed -n 1p)
+            ipv4_dns2=$(echo "$dns_v4" | sed -n 2p)
+        fi
+        if [ -n "$dns_v6" ]; then
+            ipv6_dns1=$(echo "$dns_v6" | sed -n 1p)
+            ipv6_dns2=$(echo "$dns_v6" | sed -n 2p)
+        fi
     fi
 
     # https://docs.siderolabs.com/talos/v1.14/reference/kernel#ip
