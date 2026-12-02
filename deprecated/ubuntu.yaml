@@ -91,6 +91,18 @@ autoinstall:
           for s in $user_dns; do echo "nameserver $s" >>/target/etc/resolv.conf; done
       fi
 
+      # 用户指定镜像：替换最终系统的 apt 源
+      if [ -n "$cn_mirror" ]; then
+          for file in /target/etc/apt/sources.list /target/etc/apt/sources.list.d/ubuntu.sources; do
+              if [ -f "$file" ]; then
+                  sed -i -e "s/cn\.archive\.ubuntu\.com/$cn_mirror/" \
+                      -e "s/archive\.ubuntu\.com/$cn_mirror/" \
+                      -e "s/ports\.ubuntu\.com/$cn_mirror/" \
+                      -e "s/security\.ubuntu\.com/$cn_mirror/" "$file"
+              fi
+          done
+      fi
+
       # 下载合并分区脚本
       cd /target
       curl -LO $confhome/deprecated/resize.sh
