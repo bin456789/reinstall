@@ -1736,13 +1736,8 @@ Continue?
         # 云镜像和 firmware 下载源
         if is_in_china; then
             cdimage_mirror=https://$cn_mirror/debian-cdimage
-            # 云镜像必须从 cdimage 下载，镜像没有该目录时直接报错
-            # 用户自带 --img 时无需探测
+            # 云镜像必须从 cdimage 下载
             # 传统安装的 firmware 是可选项，不在 setos 阶段拦截
-            if [ -n "$mirror_custom" ] && is_use_cloud_image && [ -z "$img" ]; then
-                is_url_alive "$cdimage_mirror/cloud/" ||
-                    error_and_exit "镜像 $cn_mirror 未收录 debian 云镜像目录，请换一个镜像或去掉 --mirror"
-            fi
         else
             cdimage_mirror=https://cdimage.debian.org/images # 在瑞典，不是 cdn
             # cloud.debian.org 同样在瑞典，不是 cdn
@@ -1774,6 +1769,10 @@ Continue?
                     ci_type=nocloud
                 fi
                 img=$cdimage_mirror/cloud/$codename/latest/debian-$releasever-$ci_type-$basearch_alt.qcow2
+                # 探测镜像文件本身，避免镜像站禁用目录浏览时误判
+                if [ -n "$mirror_custom" ] && ! is_url_alive "$img"; then
+                    error_and_exit "镜像 $cn_mirror 未收录 debian 云镜像，请换一个镜像或去掉 --mirror"
+                fi
             fi
             set_osvar img "$img"
         else
@@ -2277,8 +2276,10 @@ Continue with DD?
                     rocky) ci_mirror="https://$cn_mirror/rocky/$releasever/images/$elarch" ;;
                     fedora) ci_mirror="https://$cn_mirror/fedora/releases/$releasever/Cloud/$elarch/images" ;;
                     esac
-                    # 自定义镜像可能没有对应目录，直接报错而不是悄悄换源
-                    if [ -n "$mirror_custom" ] && ! is_url_alive "$ci_mirror/"; then
+                    # fedora 需要列目录找文件名，保留目录探测
+                    # 其他发行版探测镜像文件本身，避免镜像站禁用目录浏览时误判
+                    if [ -n "$mirror_custom" ] && [ "$distro" = fedora ] &&
+                        ! is_url_alive "$ci_mirror/"; then
                         error_and_exit "镜像 $cn_mirror 未收录 $distro 云镜像目录，请换一个镜像或去掉 --mirror"
                     fi
                 else
@@ -2313,6 +2314,9 @@ Continue with DD?
                     img=$ci_mirror/$filename
                     ;;
                 esac
+                if [ -n "$mirror_custom" ] && [ "$distro" != fedora ] && ! is_url_alive "$img"; then
+                    error_and_exit "镜像 $cn_mirror 未收录 $distro 云镜像，请换一个镜像或去掉 --mirror"
+                fi
             fi
             set_osvar img "$img"
         else

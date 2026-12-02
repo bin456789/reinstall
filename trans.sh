@@ -1514,6 +1514,10 @@ networking = {
   usePredictableInterfaceNames = false;
 EOF
 
+    if [ -n "$hostname" ]; then
+        echo "  hostName = \"$hostname\";" >>$conf_file
+    fi
+
     for ethx in $(get_eths); do
         # ipv4 使用 DHCP 时显式开启 useDHCP
         if is_dhcpv4; then
@@ -2204,6 +2208,11 @@ $nix_udev_rules
 $(cat /tmp/nixos_network_config.nix)
 ###################################################
 EOF
+        # 用户指定主机名：注释掉 nixos-generate-config 的默认值，避免重复定义
+        if [ -n "$hostname" ]; then
+            sed -i 's/^[[:space:]]*networking\.hostName[[:space:]]*=.*/# networking.hostName set by reinstall.sh/' \
+                /os/etc/nixos/configuration.nix
+        fi
         insert_into_file /os/etc/nixos/configuration.nix before "networking.hostName" -F
 
     # 修改 hardware-configuration.nix
@@ -4141,22 +4150,10 @@ create_network_manager_config() {
         $os_dir/etc/NetworkManager/system-connections/
 
     # 用户指定 DNS：不再合并 DHCP 下发的 DNS
+    # 两个协议族都要关闭，否则双栈时 NM 会合并自动 IPv6 DNS
     if [ -n "$user_dns" ]; then
-        has_v4=false
-        has_v6=false
-        for s in $user_dns; do
-            case "$s" in
-            *:*) has_v6=true ;;
-            *) has_v4=true ;;
-            esac
-        done
         for file in "$os_dir"/etc/NetworkManager/system-connections/cloud-init-eth*.nmconnection; do
-            if $has_v4; then
-                sed -i '/^\[ipv4\]$/a ignore-auto-dns=true' "$file"
-            fi
-            if $has_v6; then
-                sed -i '/^\[ipv6\]$/a ignore-auto-dns=true' "$file"
-            fi
+            sed -i -e '/^\[ipv4\]$/a ignore-auto-dns=true' -e '/^\[ipv6\]$/a ignore-auto-dns=true' "$file"
         done
     fi
 
@@ -9005,14 +9002,23 @@ install_redhat_ubuntu() {
     # 重新整理 extra，因为grub会处理掉引号，要重新添加引号
     extra_cmdline=''
     for var in $(grep -o '\bextra_[^ ]*' /proc/cmdline | xargs); do
-        if [[ "$var" = "extra_main_disk=*" ]]; then
+        case "$var" in
+        extra_main_disk=*)
             # 重新记录主硬盘
             refind_main_disk
             extra_cmdline="$extra_cmdline extra_main_disk=$main_disk"
-        else
+            ;;
+        extra_dns=*)
+            # 带空格的 DNS 列表会被 grep 截断，下面用完整解析值重新添加
+            ;;
+        *)
             extra_cmdline="$extra_cmdline $(echo $var | sed -E "s/(extra_[^=]*)=(.*)/\1='\2'/")"
-        fi
+            ;;
+        esac
     done
+    if [ -n "$user_dns" ]; then
+        extra_cmdline="$extra_cmdline extra_dns='$user_dns'"
+    fi
 
     # 安装红帽系时，只有最后一个有安装界面显示
     # https://anaconda-installer.readthedocs.io/en/latest/boot-options.html#console
