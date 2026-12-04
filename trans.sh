@@ -10,7 +10,7 @@ set -eE
 
 # 用于判断 reinstall.sh 和 trans.sh 是否兼容
 # shellcheck disable=SC2034
-SCRIPT_VERSION=4BACD833-A585-23BA-6CBB-9AA4E08E0005
+SCRIPT_VERSION=8E7C1F52-D04A-4B61-9C3E-2F6A1B7D5E90
 
 TRUE=0
 FALSE=1
@@ -1514,6 +1514,10 @@ networking = {
   usePredictableInterfaceNames = false;
 EOF
 
+    if [ -n "$hostname" ]; then
+        echo "  hostName = \"$hostname\";" >>$conf_file
+    fi
+
     for ethx in $(get_eths); do
         # ipv4 使用 DHCP 时显式开启 useDHCP
         if is_dhcpv4; then
@@ -1795,6 +1799,21 @@ install_alpine() {
     chroot /os apk add dhcpcd
     chroot /os sed -i '/^slaac private/s/^/#/' /etc/dhcpcd.conf
     chroot /os sed -i '/^#slaac hwaddr/s/^#//' /etc/dhcpcd.conf
+
+    # 用户指定的主机名/DNS
+    apply_user_hostname /os
+    if [ -n "$user_dns" ]; then
+        apply_user_dns_for_dhcp_client /os
+        # busybox udhcpc 开机续租时会重写 resolv.conf，用 RESOLV_CONF="no" 禁止
+        mkdir -p /os/etc/udhcpc
+        grep -qx 'RESOLV_CONF="no"' /os/etc/udhcpc/udhcpc.conf 2>/dev/null ||
+            echo 'RESOLV_CONF="no"' >>/os/etc/udhcpc/udhcpc.conf
+        # 预置 resolv.conf，先删再写，避免它是软链接时写到安装环境
+        rm -f /os/etc/resolv.conf
+        for s in $user_dns; do
+            echo "nameserver $s" >>/os/etc/resolv.conf
+        done
+    fi
 
     # 安装其他部件
     chroot /os setup-keymap us us
@@ -2188,6 +2207,11 @@ $nix_udev_rules
 $(cat /tmp/nixos_network_config.nix)
 ###################################################
 EOF
+        # 用户指定主机名：注释掉 nixos-generate-config 的默认值，避免重复定义
+        if [ -n "$hostname" ]; then
+            sed -i 's/^[[:space:]]*networking\.hostName[[:space:]]*=.*/# networking.hostName set by reinstall.sh/' \
+                /os/etc/nixos/configuration.nix
+        fi
         insert_into_file /os/etc/nixos/configuration.nix before "networking.hostName" -F
 
     # 修改 hardware-configuration.nix
@@ -2362,8 +2386,53 @@ get_fs_of_mount_point() {
     mount | awk -v mp="$1" '$3==mp {print $5}' | grep .
 }
 
+# 用户 --hostname：写入最终系统的 /etc/hostname 和 /etc/hosts
+apply_user_hostname() {
+    local os_dir=$1
+    [ -n "$hostname" ] || return 0
+    echo "$hostname" >"$os_dir/etc/hostname"
+    if [ -f "$os_dir/etc/hosts" ]; then
+        if grep -q '^127\.0\.1\.1' "$os_dir/etc/hosts"; then
+            sed -i "s/^127\.0\.1\.1.*/127.0.1.1 $hostname/" "$os_dir/etc/hosts"
+        else
+            echo "127.0.1.1 $hostname" >>"$os_dir/etc/hosts"
+        fi
+    fi
+}
+
+# 用户 --dns：让 ifupdown 系的 DHCP 客户端固定使用用户 DNS
+# 否则开机时 dhcpcd/dhclient 会用 DHCP 下发的 DNS 覆盖 resolv.conf
+apply_user_dns_for_dhcp_client() {
+    local os_dir=$1
+    [ -n "$user_dns" ] || return 0
+    # debian 13+ / kali / alpine 用 dhcpcd，全局静态 DNS 须在 interface 块之前
+    if [ -f "$os_dir/etc/dhcpcd.conf" ]; then
+        if grep -q '^static domain_name_servers=' "$os_dir/etc/dhcpcd.conf"; then
+            # 镜像自带静态 DNS 时，以用户指定的值为准
+            sed -i "s/^static domain_name_servers=.*/static domain_name_servers=$user_dns/" "$os_dir/etc/dhcpcd.conf"
+        else
+            { echo "static domain_name_servers=$user_dns"; cat "$os_dir/etc/dhcpcd.conf"; } >"$os_dir/etc/dhcpcd.conf.new" &&
+                mv "$os_dir/etc/dhcpcd.conf.new" "$os_dir/etc/dhcpcd.conf"
+        fi
+    fi
+    # debian ≤12 用 isc-dhcp-client
+    if [ -f "$os_dir/etc/dhcp/dhclient.conf" ]; then
+        local dns_comma
+        dns_comma=$(echo $user_dns | tr ' ' ',')
+        if grep -q '^supersede domain-name-servers' "$os_dir/etc/dhcp/dhclient.conf"; then
+            # 镜像自带 supersede 时，以用户指定的值为准
+            sed -i "s/^supersede domain-name-servers .*/supersede domain-name-servers $dns_comma;/" "$os_dir/etc/dhcp/dhclient.conf"
+        else
+            { echo "supersede domain-name-servers $dns_comma;"; cat "$os_dir/etc/dhcp/dhclient.conf"; } >"$os_dir/etc/dhcp/dhclient.conf.new" &&
+                mv "$os_dir/etc/dhcp/dhclient.conf.new" "$os_dir/etc/dhcp/dhclient.conf"
+        fi
+    fi
+}
+
 basic_init() {
     local os_dir=$1
+
+    apply_user_hostname "$os_dir"
 
     # 此时不能用
     # chroot $os_dir timedatectl set-timezone Etc/UTC
@@ -4079,6 +4148,14 @@ create_network_manager_config() {
     cp /out/etc/NetworkManager/system-connections/cloud-init-eth*.nmconnection \
         $os_dir/etc/NetworkManager/system-connections/
 
+    # 用户指定 DNS：不再合并 DHCP 下发的 DNS
+    # 两个协议族都要关闭，否则双栈时 NM 会合并自动 IPv6 DNS
+    if [ -n "$user_dns" ]; then
+        for file in "$os_dir"/etc/NetworkManager/system-connections/cloud-init-eth*.nmconnection; do
+            sed -i -e '/^\[ipv4\]$/a ignore-auto-dns=true' -e '/^\[ipv6\]$/a ignore-auto-dns=true' "$file"
+        done
+    fi
+
     # 清理
     rm -rf /out
     apk del cloud-init
@@ -4199,10 +4276,18 @@ EOF
         else
             # non-ELTS
             if is_in_china; then
-                # 不处理 security 源 security.debian.org/debian-security 和 /etc/apt/mirrors/debian-security.list
                 for file in $os_dir/etc/apt/mirrors/debian.list $os_dir/etc/apt/sources.list; do
                     if [ -f "$file" ]; then
                         sed -i "s|deb\.debian\.org/debian|$deb_mirror|" "$file"
+                    fi
+                done
+                # security 源也跟随用户指定的镜像
+                for file in $os_dir/etc/apt/mirrors/debian-security.list \
+                    $os_dir/etc/apt/sources.list $os_dir/etc/apt/sources.list.d/debian.sources; do
+                    if [ -f "$file" ]; then
+                        # 旧地址 security.debian.org 和 debian 12 云镜像用的 deb.debian.org 都要换
+                        sed -i -e "s|security\.debian\.org/debian-security|$cn_mirror/debian-security|" \
+                            -e "s|deb\.debian\.org/debian-security|$cn_mirror/debian-security|" "$file"
                     fi
                 done
             fi
@@ -4318,6 +4403,7 @@ EOF
         # 静态时 networking 服务不会根据 /etc/network/interfaces 更新 resolv.conf
         # 动态时使用了 isc-dhcp-client 支持自动更新 resolv.conf
         # 另外 debian iso 不会安装 rdnssd
+        apply_user_dns_for_dhcp_client $os_dir
         keep_now_resolv_conf $os_dir
     fi
 
@@ -5778,6 +5864,11 @@ EOF
                 if grep -q '^DHCPV6C=yes' "$file"; then
                     sed -i '/^IPV6_AUTOCONF=no/d' "$file"
                 fi
+                # 用户指定 DNS：有 DNS 行时关闭 PEERDNS，避免被 DHCP 下发的 DNS 覆盖
+                if [ -n "$user_dns" ] && grep -q '^DNS[0-9]*=' "$file"; then
+                    sed -i '/^PEERDNS=/d' "$file"
+                    sed -i '1i PEERDNS=no' "$file"
+                fi
                 cat -n "$file"
             done
         else
@@ -5813,8 +5904,9 @@ EOF
                 if [ -f $file ]; then
                     # cn.archive.ubuntu.com 不在国内还严重丢包
                     # https://www.itdog.cn/ping/cn.archive.ubuntu.com
-                    sed -i 's/archive.ubuntu.com/mirror.nju.edu.cn/' $file # x64
-                    sed -i 's/ports.ubuntu.com/mirror.nju.edu.cn/' $file   # arm
+                    sed -i "s/archive\.ubuntu\.com/$cn_mirror/" $file # x64
+                    sed -i "s/ports\.ubuntu\.com/$cn_mirror/" $file   # arm
+                    sed -i "s/security\.ubuntu\.com/$cn_mirror/" $file
                 fi
             done
         fi
@@ -5899,6 +5991,51 @@ EOF
 
             # 清理
             rm -rf $os_dir/net.cfg
+        fi
+
+        # 用户指定 DNS：直接改 50-cloud-init.yaml 的接口段
+        # 开机 fix-eth-name 只改网卡名，不会丢这段配置
+        # 不能单独写 99 文件：网卡从 eth0 改名后，两个 unit 同时匹配，主配置字典序更靠前会覆盖它
+        if [ -n "$user_dns" ]; then
+            netplan_file=$os_dir/etc/netplan/50-cloud-init.yaml
+            if [ -f "$netplan_file" ]; then
+                # 第一遍检查已有 key，避免重复；第二遍按需插入 overrides 和 nameservers
+                # 双栈接口的两个 overrides 必须写同样的 key，因此不看用户 DNS 的地址族
+                awk -v ns="$user_dns" '
+                FNR == NR {
+                    if ($0 ~ /^[[:space:]]*nameservers:[[:space:]]*$/) has_ns = 1
+                    if ($0 ~ /^[[:space:]]*dhcp4-overrides:[[:space:]]*$/) has_ov4 = 1
+                    if ($0 ~ /^[[:space:]]*dhcp6-overrides:[[:space:]]*$/) has_ov6 = 1
+                    next
+                }
+                {
+                    print
+                    match($0, /^[[:space:]]*/)
+                    ind = substr($0, 1, RLENGTH)
+                    if (!has_ov4 &&
+                        $0 ~ /^[[:space:]]*dhcp4:[[:space:]]*(true|yes)[[:space:]]*$/) {
+                        print ind "dhcp4-overrides:"
+                        print ind "    use-dns: false"
+                    }
+                    if (!has_ov6 &&
+                        $0 ~ /^[[:space:]]*dhcp6:[[:space:]]*(true|yes)[[:space:]]*$/) {
+                        print ind "dhcp6-overrides:"
+                        print ind "    use-dns: false"
+                    }
+                    if (!has_ns && !ns_added &&
+                        $0 ~ /^[[:space:]]*dhcp[46]:[[:space:]]*(true|yes)[[:space:]]*$/) {
+                        print ind "nameservers:"
+                        print ind "    addresses:"
+                        n = split(ns, arr, " ")
+                        for (i = 1; i <= n; i++) print ind "        - " arr[i]
+                        ns_added = 1
+                    }
+                }
+                ' "$netplan_file" "$netplan_file" >"$netplan_file.tmp" &&
+                    # 用 cat 覆写而不是 mv，保留原文件权限，避免 netplan 权限告警
+                    cat "$netplan_file.tmp" >"$netplan_file" &&
+                    rm -f "$netplan_file.tmp"
+            fi
         fi
 
         # 自带的 60-cloudimg-settings.conf 禁止了 PasswordAuthentication
@@ -8864,14 +9001,23 @@ install_redhat_ubuntu() {
     # 重新整理 extra，因为grub会处理掉引号，要重新添加引号
     extra_cmdline=''
     for var in $(grep -o '\bextra_[^ ]*' /proc/cmdline | xargs); do
-        if [[ "$var" = "extra_main_disk=*" ]]; then
+        case "$var" in
+        extra_main_disk=*)
             # 重新记录主硬盘
             refind_main_disk
             extra_cmdline="$extra_cmdline extra_main_disk=$main_disk"
-        else
+            ;;
+        extra_dns=*)
+            # 带空格的 DNS 列表会被 grep 截断，下面用完整解析值重新添加
+            ;;
+        *)
             extra_cmdline="$extra_cmdline $(echo $var | sed -E "s/(extra_[^=]*)=(.*)/\1='\2'/")"
-        fi
+            ;;
+        esac
     done
+    if [ -n "$user_dns" ]; then
+        extra_cmdline="$extra_cmdline extra_dns='$user_dns'"
+    fi
 
     # 安装红帽系时，只有最后一个有安装界面显示
     # https://anaconda-installer.readthedocs.io/en/latest/boot-options.html#console
@@ -9098,6 +9244,11 @@ rm -f /etc/runlevels/default/local
 
 # 提取变量
 extract_env_from_cmdline
+
+# 用户指定的主机名/DNS/镜像（extra_hostname / extra_dns / extra_cn_mirror）
+# user_dns 单独保存，因为 trans.sh 内部有 for dns in ... 循环会覆盖 dns
+user_dns=$dns
+cn_mirror=${cn_mirror:-mirror.nju.edu.cn}
 
 # 带参数运行部分
 # 重新下载并 exec 运行新脚本

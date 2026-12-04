@@ -10,8 +10,12 @@ confhome=https://raw.githubusercontent.com/bin456789/reinstall/main
 confhome_cn=https://cnb.cool/bin456789/reinstall/-/git/raw/main
 # confhome_cn=https://www.ghproxy.cc/https://raw.githubusercontent.com/bin456789/reinstall/main
 
+# 国内软件源镜像主机，可用 --mirror 覆盖
+cn_mirror=mirror.nju.edu.cn
+mirror_custom=
+
 # 用于判断 reinstall.sh 和 trans.sh 是否兼容
-SCRIPT_VERSION=4BACD833-A585-23BA-6CBB-9AA4E08E0005
+SCRIPT_VERSION=8E7C1F52-D04A-4B61-9C3E-2F6A1B7D5E90
 
 # 记录要用到的 windows 程序，运行时输出删除 \r
 WINDOWS_EXES='cmd powershell wmic reg diskpart netsh bcdedit mountvol'
@@ -120,6 +124,9 @@ Usage: $reinstall_____ anolis      7|8|23
                        [--no-auto-drivers]         (only for iso installation)
 
                        For Linux Only:
+                       [--hostname    HOSTNAME]
+                       [--dns         DNS]        (comma or space separated, applies to install env and final system)
+                       [--mirror      HOST]       (china mirror host, always used, e.g. mirrors.sjtug.sjtu.edu.cn)
                        [--no-cloud-kernel]         (only for Debian/Ubuntu/Alpine/openSUSE)
 
        Manual:         https://github.com/bin456789/reinstall
@@ -369,6 +376,90 @@ is_digit() {
 
 is_port_valid() {
     is_digit "$1" && [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+}
+
+# RFC 1123：每段 1-63 字符，字母数字开头结尾，中间可连字符
+# Linux 主机名上限为 HOST_NAME_MAX=64 字节，超长会设置失败
+is_hostname_valid() {
+    [[ "$1" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$ ]] &&
+        [ "${#1}" -le 64 ]
+}
+
+is_dns_valid() {
+    # IPv4
+    if [[ "$1" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+        local n
+        for n in ${1//./ }; do
+            if [ "$n" -gt 255 ] || [[ "$n" == 0[0-9]* ]]; then
+                return 1
+            fi
+        done
+        return 0
+    fi
+    # IPv6（宽松：只允许十六进制和冒号，至多一个 ::，每段 1-4 位十六进制，总段数 ≤8/9）
+    if [[ "$1" =~ ^[0-9a-fA-F:]{2,45}$ ]] && [[ "$1" != *::*::* ]] && [[ "$1" != *:::* ]]; then
+        local IFS=:
+        local -a segs
+        local seg
+        local has_colon2=false
+        [[ "$1" == *::* ]] && has_colon2=true
+        # 无 :: 时首尾不允许出现冒号
+        if ! $has_colon2 && [[ "$1" == :* || "$1" == *: ]]; then
+            return 1
+        fi
+        read -ra segs <<<"$1"
+        local empties=0
+        for seg in "${segs[@]}"; do
+            if [ -z "$seg" ]; then
+                empties=$((empties + 1))
+                continue
+            fi
+            [[ "$seg" =~ ^[0-9a-fA-F]{1,4}$ ]] || return 1
+        done
+        # bash read 的空段行为：中间 :: 产生 1 个空段，开头 :: 产生 2 个，结尾 :: 被丢弃
+        if $has_colon2; then
+            case "$1" in
+            ::*)
+                # 开头 ::
+                [ "$empties" -eq 1 ] || [ "$empties" -eq 2 ] && [ "${#segs[@]}" -le 9 ] && return 0
+                ;;
+            *::)
+                # 结尾 ::（read 保留一个尾部空段）
+                { [ "$empties" -eq 0 ] || [ "$empties" -eq 1 ]; } && [ "${#segs[@]}" -le 9 ] && return 0
+                ;;
+            *)
+                # 中间 ::
+                [ "$empties" -eq 1 ] && [ "${#segs[@]}" -le 9 ] && return 0
+                ;;
+            esac
+        else
+            # 无 :: 时必须恰好 8 段
+            [ "$empties" -eq 0 ] && [ "${#segs[@]}" -eq 8 ] && return 0
+        fi
+    fi
+    return 1
+}
+
+# DNS 可用性探测：优先真实查询，退回 TCP 53 连接（所有 DNS 服务器必须支持 TCP）
+# 不用 nslookup：部分平台失败时退出码为 0，会误判
+is_dns_alive() {
+    local server=$1
+    if is_have_cmd dig; then
+        timeout 8 dig +time=3 +tries=1 "@$server" qq.com A +short >/dev/null 2>&1 && return 0
+    fi
+    timeout 8 bash -c "exec 3<>/dev/tcp/$server/53" 2>/dev/null
+}
+
+# 镜像主机校验：只允许主机名，不允许协议、路径、端口
+# 每段 1-63 字符，字母数字开头结尾，至少两段
+is_mirror_valid() {
+    [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$ ]]
+}
+
+# 自定义镜像目录探测，仅用于 --mirror，失败不报错
+# 用 range GET 而不是 HEAD，HEAD 在部分镜像被禁用
+is_url_alive() {
+    command curl --insecure -fsL --connect-timeout 8 --max-time 20 -r 0-0 -o /dev/null "$1" >/dev/null 2>&1
 }
 
 get_host_by_url() {
@@ -1552,13 +1643,27 @@ setos() {
 
         # 不要用https 因为甲骨文云arm initramfs阶段不会从硬件同步时钟，导致访问https出错
         if is_in_china; then
-            mirror=http://mirror.nju.edu.cn/alpine/v$releasever
+            # 引导文件固定用南京：modloop 由 busybox wget 下载，UA 是 Wget，
+            # 中科大等站点会以 403 拦截，且 initramfs 内无法修改 UA
+            boot_mirror=http://mirror.nju.edu.cn/alpine/v$releasever
+            # 最终系统是 alpine 时，软件源仍用用户指定镜像；镜像没有 alpine 源则回退南京
+            if [ "$distro" = alpine ]; then
+                mirror=http://$cn_mirror/alpine/v$releasever
+                if [ -n "$mirror_custom" ] &&
+                    ! is_url_alive "$mirror/main/$basearch/APKINDEX.tar.gz"; then
+                    warn false "镜像 $cn_mirror 未收录 alpine 源，改用南京镜像"
+                    mirror=http://mirror.nju.edu.cn/alpine/v$releasever
+                fi
+            else
+                mirror=$boot_mirror
+            fi
         else
-            mirror=http://dl-cdn.alpinelinux.org/alpine/v$releasever
+            boot_mirror=http://dl-cdn.alpinelinux.org/alpine/v$releasever
+            mirror=$boot_mirror
         fi
-        set_osvar vmlinuz "$mirror/releases/$basearch/netboot/vmlinuz-$flavour"
-        set_osvar initrd "$mirror/releases/$basearch/netboot/initramfs-$flavour"
-        set_osvar modloop "$mirror/releases/$basearch/netboot/modloop-$flavour"
+        set_osvar vmlinuz "$boot_mirror/releases/$basearch/netboot/vmlinuz-$flavour"
+        set_osvar initrd "$boot_mirror/releases/$basearch/netboot/initramfs-$flavour"
+        set_osvar modloop "$boot_mirror/releases/$basearch/netboot/modloop-$flavour"
         set_osvar repo "$mirror/main"
     }
 
@@ -1605,6 +1710,7 @@ Continue?
             if is_in_china; then
                 # https://github.com/tuna/issues/issues/1999
                 # nju 也没同步
+                # debian-elts 和 debian-archive 只有少数站点同步，这里固定用 nju，不跟随 --mirror
                 udeb_mirror=deb.freexian.com/extended-lts
                 deb_mirror=mirror.nju.edu.cn/debian-elts
                 initrd_mirror=mirror.nju.edu.cn/debian-archive/debian
@@ -1618,7 +1724,7 @@ Continue?
             if is_in_china; then
                 # ftp.cn.debian.org 不在国内还严重丢包
                 # https://www.itdog.cn/ping/ftp.cn.debian.org
-                mirror=mirror.nju.edu.cn/debian
+                mirror=$cn_mirror/debian
             else
                 mirror=deb.debian.org/debian # fastly
             fi
@@ -1629,7 +1735,9 @@ Continue?
 
         # 云镜像和 firmware 下载源
         if is_in_china; then
-            cdimage_mirror=https://mirror.nju.edu.cn/debian-cdimage
+            cdimage_mirror=https://$cn_mirror/debian-cdimage
+            # 云镜像必须从 cdimage 下载
+            # 传统安装的 firmware 是可选项，不在 setos 阶段拦截
         else
             cdimage_mirror=https://cdimage.debian.org/images # 在瑞典，不是 cdn
             # cloud.debian.org 同样在瑞典，不是 cdn
@@ -1661,6 +1769,10 @@ Continue?
                     ci_type=nocloud
                 fi
                 img=$cdimage_mirror/cloud/$codename/latest/debian-$releasever-$ci_type-$basearch_alt.qcow2
+                # 探测镜像文件本身，避免镜像站禁用目录浏览时误判
+                if [ -n "$mirror_custom" ] && ! is_url_alive "$img"; then
+                    error_and_exit "镜像 $cn_mirror 未收录 debian 云镜像，请换一个镜像或去掉 --mirror"
+                fi
             fi
             set_osvar img "$img"
         else
@@ -1685,8 +1797,9 @@ Continue?
             :
         else
             # 传统安装
+            # 变量名不能叫 hostname，会覆盖用户 --hostname 参数
             if is_in_china; then
-                hostname=mirror.nju.edu.cn
+                kali_hostname=$cn_mirror
             else
                 # http.kali.org (geoip 重定向) 到 kali.download (cf) 或最近的站点
                 # 文档还说 which is guaranteed to be up-to-date
@@ -1694,18 +1807,18 @@ Continue?
                 # 因此这里用 kali.download (cf)
                 # https://www.kali.org/docs/community/kali-linux-mirrors/
                 # https://www.kali.org/docs/general-use/kali-apt-sources/
-                hostname=kali.download
+                kali_hostname=kali.download
             fi
             codename=kali-$releasever
-            mirror=http://$hostname/kali/dists/$codename/main/installer-$basearch_alt/current/images/netboot/debian-installer/$basearch_alt
+            mirror=http://$kali_hostname/kali/dists/$codename/main/installer-$basearch_alt/current/images/netboot/debian-installer/$basearch_alt
 
             is_virt && flavour=-cloud || flavour=
 
             set_osvar vmlinuz "$mirror/linux"
             set_osvar initrd "$mirror/initrd.gz"
             set_osvar ks "$confhome/debian.cfg"
-            set_osvar deb_mirror "$hostname/kali"
-            set_osvar udeb_mirror "$hostname/kali"
+            set_osvar deb_mirror "$kali_hostname/kali"
+            set_osvar udeb_mirror "$kali_hostname/kali"
             set_osvar codename "$codename"
             set_osvar kernel "linux-image$flavour-$basearch_alt"
             # 缺少 firmware 下载
@@ -1731,7 +1844,7 @@ Continue?
                     #   https://unicom.mirrors.ustc.edu.cn/ubuntu-cloud-images/releases/
                     #            https://mirror.nju.edu.cn/ubuntu-cloud-images/releases/
 
-                    ci_mirror=https://mirror.nju.edu.cn/ubuntu-cloud-images
+                    ci_mirror=https://$cn_mirror/ubuntu-cloud-images
                 else
                     ci_mirror=https://cloud-images.ubuntu.com
                 fi
@@ -1757,15 +1870,39 @@ Continue?
                     # 用 codename 而不是 releasever，可减少一次跳转
                     img=$ci_mirror/releases/$codename/release/ubuntu-$releasever-server-cloudimg-$basearch_img.img
                 fi
+
+                # 自定义镜像可能使用旧目录结构 <codename>/<日期>/，先探测，找不到直接报错
+                if [ -n "$mirror_custom" ] && [ "$ci_mirror" = "https://$cn_mirror/ubuntu-cloud-images" ] &&
+                    ! is_url_alive "$img"; then
+                    latest=$(command curl -sL --insecure --connect-timeout 10 --max-time 30 \
+                        "$ci_mirror/$codename/" 2>/dev/null | grep -oE '[0-9]{8}/' | sort -u | tail -1)
+                    alt=
+                    if [ -n "$latest" ]; then
+                        if [ "$minimal" = 1 ]; then
+                            alt=$ci_mirror/$codename/${latest}${codename}-minimal-cloudimg-$basearch_img.img
+                        else
+                            alt=$ci_mirror/$codename/${latest}${codename}-server-cloudimg-$basearch_img.img
+                        fi
+                    fi
+                    if [ -n "$alt" ] && is_url_alive "$alt"; then
+                        img=$alt
+                    else
+                        error_and_exit "镜像 $cn_mirror 未收录该 ubuntu 云镜像，请换一个镜像或去掉 --mirror"
+                    fi
+                fi
             fi
             set_osvar img "$img"
         else
             # 传统安装
             if is_in_china; then
                 case "$basearch" in
-                "x86_64") mirror=https://mirror.nju.edu.cn/ubuntu-releases/$releasever ;;
-                "aarch64") mirror=https://mirror.nju.edu.cn/ubuntu-cdimage/releases/$releasever/release ;;
+                "x86_64") mirror=https://$cn_mirror/ubuntu-releases/$releasever ;;
+                "aarch64") mirror=https://$cn_mirror/ubuntu-cdimage/releases/$releasever/release ;;
                 esac
+                # 自定义镜像可能没有对应目录，直接报错而不是悄悄换源
+                if [ -n "$mirror_custom" ] && ! is_url_alive "$mirror/"; then
+                    error_and_exit "镜像 $cn_mirror 未收录 ubuntu 安装镜像目录，请换一个镜像或去掉 --mirror"
+                fi
             else
                 case "$basearch" in
                 "x86_64") mirror=https://releases.ubuntu.com/$releasever ;;
@@ -1790,7 +1927,7 @@ Continue?
     setos_arch() {
         if [ "$basearch" = "x86_64" ]; then
             if is_in_china; then
-                mirror=https://mirror.nju.edu.cn/archlinux
+                mirror=https://$cn_mirror/archlinux
             else
                 # https://archlinux.org/mirrorlist/all/   # 镜像源列表
                 # mirror=https://geo.mirror.pkgbuild.com  # geoip
@@ -1798,7 +1935,7 @@ Continue?
             fi
         else
             if is_in_china; then
-                mirror=https://mirror.nju.edu.cn/archlinuxarm
+                mirror=https://$cn_mirror/archlinuxarm
             else
                 # https 证书有问题
                 mirror=http://mirror.archlinuxarm.org # geoip
@@ -1824,7 +1961,7 @@ Continue?
 
     setos_nixos() {
         if is_in_china; then
-            mirror=https://mirror.nju.edu.cn/nix-channels
+            mirror=https://$cn_mirror/nix-channels
         else
             # https://nixos.org/channels 没有 ipv6
             # 且跳转到 https://channels.nixos.org
@@ -1844,7 +1981,7 @@ Continue?
 
     setos_gentoo() {
         if is_in_china; then
-            mirror=https://mirror.nju.edu.cn/gentoo
+            mirror=https://$cn_mirror/gentoo
         else
             mirror=https://distfiles.gentoo.org # cdn77
         fi
@@ -1885,7 +2022,7 @@ Continue?
 
         if [ -z "$img" ]; then
             if is_in_china; then
-                mirror=https://mirror.nju.edu.cn/opensuse
+                mirror=https://$cn_mirror/opensuse
             else
                 mirror=https://downloadcontentcdn.opensuse.org
             fi
@@ -2099,7 +2236,7 @@ Continue with DD?
     setos_aosc() {
         if [ -z "$img" ]; then
             if is_in_china; then
-                mirror=https://mirror.nju.edu.cn/anthon/aosc-os
+                mirror=https://$cn_mirror/anthon/aosc-os
             else
                 # 服务器在香港
                 mirror=https://releases.aosc.io
@@ -2134,11 +2271,17 @@ Continue with DD?
             if [ -z "$img" ]; then
                 if is_in_china; then
                     case $distro in
-                    centos) ci_mirror="https://mirror.nju.edu.cn/centos-cloud/centos" ;;
-                    almalinux) ci_mirror="https://mirror.nju.edu.cn/almalinux/$releasever/cloud/$elarch/images" ;;
-                    rocky) ci_mirror="https://mirror.nju.edu.cn/rocky/$releasever/images/$elarch" ;;
-                    fedora) ci_mirror="https://mirror.nju.edu.cn/fedora/releases/$releasever/Cloud/$elarch/images" ;;
+                    centos) ci_mirror="https://$cn_mirror/centos-cloud/centos" ;;
+                    almalinux) ci_mirror="https://$cn_mirror/almalinux/$releasever/cloud/$elarch/images" ;;
+                    rocky) ci_mirror="https://$cn_mirror/rocky/$releasever/images/$elarch" ;;
+                    fedora) ci_mirror="https://$cn_mirror/fedora/releases/$releasever/Cloud/$elarch/images" ;;
                     esac
+                    # fedora 需要列目录找文件名，保留目录探测
+                    # 其他发行版探测镜像文件本身，避免镜像站禁用目录浏览时误判
+                    if [ -n "$mirror_custom" ] && [ "$distro" = fedora ] &&
+                        ! is_url_alive "$ci_mirror/"; then
+                        error_and_exit "镜像 $cn_mirror 未收录 $distro 云镜像目录，请换一个镜像或去掉 --mirror"
+                    fi
                 else
                     case $distro in
                     centos) ci_mirror="https://cloud.centos.org/centos" ;;
@@ -2171,6 +2314,9 @@ Continue with DD?
                     img=$ci_mirror/$filename
                     ;;
                 esac
+                if [ -n "$mirror_custom" ] && [ "$distro" != fedora ] && ! is_url_alive "$img"; then
+                    error_and_exit "镜像 $cn_mirror 未收录 $distro 云镜像，请换一个镜像或去掉 --mirror"
+                fi
             fi
             set_osvar img "$img"
         else
@@ -3499,7 +3645,7 @@ install_grub_linux_efi() {
         fedora_ver=$(get_latest_distro_releasever fedora)
 
         if is_in_china; then
-            mirror=https://mirror.nju.edu.cn/fedora
+            mirror=https://$cn_mirror/fedora
         else
             mirror=https://d2lzkl7pfhq30w.cloudfront.net/pub/fedora/linux
         fi
@@ -3507,7 +3653,7 @@ install_grub_linux_efi() {
         curl -Lo $tmp/$grub_efi $mirror/releases/$fedora_ver/Everything/$basearch/os/EFI/BOOT/$grub_efi
     else
         if is_in_china; then
-            mirror=https://mirror.nju.edu.cn/opensuse
+            mirror=https://$cn_mirror/opensuse
         else
             mirror=https://downloadcontentcdn.opensuse.org
         fi
@@ -3526,16 +3672,23 @@ download_and_extract_apk() {
     local extract_dir=$3
 
     install_pkg tar xz
-    is_in_china && mirror=http://mirror.nju.edu.cn/alpine || mirror=https://dl-cdn.alpinelinux.org/alpine
-    package_apk=$(curl -L $mirror/v$alpine_ver/main/$basearch/ | grep -oP "$package-[^-]*-[^-]*\.apk" | sort -u)
-    if ! [ "$(wc -l <<<"$package_apk")" -eq 1 ]; then
-        error_and_exit "find no/multi apks."
+    is_in_china && mirror=http://$cn_mirror/alpine || mirror=https://dl-cdn.alpinelinux.org/alpine
+    # 自定义镜像可能没有 alpine 源（如北大），回退南京
+    if [ -n "$mirror_custom" ] && [ "$mirror" = "http://$cn_mirror/alpine" ] &&
+        ! is_url_alive "$mirror/v$alpine_ver/main/$basearch/APKINDEX.tar.gz"; then
+        warn false "镜像 $cn_mirror 未收录 alpine 源，改用南京镜像"
+        mirror=http://mirror.nju.edu.cn/alpine
     fi
+    # 从 APKINDEX 取文件名，不抓 HTML 目录列表：部分镜像（如 ustc）列表分页会漏包
+    apk_file=$(curl -sL $mirror/v$alpine_ver/main/$basearch/APKINDEX.tar.gz |
+        tar xzO APKINDEX |
+        awk -F: -v p="$package" '$1=="P"{name=$2} $1=="V"{if(name==p){print name"-"$2".apk"; exit}}')
+    [ -n "$apk_file" ] || error_and_exit "find no apks."
     mkdir -p "$extract_dir"
 
     # 屏蔽警告
     tar 2>&1 | grep -q BusyBox && tar_args= || tar_args=--warning=no-unknown-keyword
-    curl -L "$mirror/v$alpine_ver/main/$basearch/$package_apk" | tar xz $tar_args -C "$extract_dir"
+    curl -L "$mirror/v$alpine_ver/main/$basearch/$apk_file" | tar xz $tar_args -C "$extract_dir"
 }
 
 install_grub_win() {
@@ -3643,7 +3796,7 @@ install_grub_win() {
         if false; then
             # g2ldr.mbr
             # 部分国内机无法访问 ftp.cn.debian.org
-            is_in_china && host=mirror.nju.edu.cn || host=deb.debian.org
+            is_in_china && host=$cn_mirror || host=deb.debian.org
             curl -LO http://$host/debian/tools/win32-loader/oldstable/win32-loader.exe
             7z x win32-loader.exe 'g2ldr.mbr' -o$tmp/win32-loader -r -y -bso0
             find $tmp/win32-loader -name 'g2ldr.mbr' -exec cp {} /cygdrive/$c/ \;
@@ -3767,7 +3920,7 @@ build_extra_cmdline() {
     for key in confhome hold force_boot_mode force_cn cloud_image no_cloud_kernel main_disk \
         force_old_windows_setup no_auto_drivers no_lockout_threshold \
         elts deb_mirror \
-        username ssh_port rdp_port web_port web_path allow_ping; do
+        username ssh_port rdp_port web_port web_path allow_ping hostname dns; do
         value=${!key}
         if [ -n "$value" ]; then
             is_need_quote "$value" &&
@@ -3775,6 +3928,11 @@ build_extra_cmdline() {
                 extra_cmdline+=" extra_$key=$value"
         fi
     done
+
+    # 仅用户指定 --mirror 时才传递，默认行为不变
+    if [ -n "$mirror_custom" ]; then
+        extra_cmdline+=" extra_cn_mirror=$cn_mirror"
+    fi
 
     # 指定最终安装系统的 mirrorlist，链接有&，在grub中是特殊字符，所以要加引号
     if [ -n "$finalos_mirrorlist" ]; then
@@ -3829,9 +3987,9 @@ build_nextos_cmdline() {
         nextos_cmdline+=" mirror/http/hostname=${nextos_udeb_mirror%/*}"
         nextos_cmdline+=" mirror/http/directory=/${nextos_udeb_mirror##*/}"
         nextos_cmdline+=" base-installer/kernel/image=$nextos_kernel"
-        # security 源也使用南京大学镜像
+        # security 源也使用国内镜像
         if [ "$nextos_distro" = debian ] && is_in_china; then
-            nextos_cmdline+=" apt-setup/security_host=mirror.nju.edu.cn"
+            nextos_cmdline+=" apt-setup/security_host=$cn_mirror"
         fi
         # elts 的 debian 不能用 security 源，否则安装过程会提示无法访问
         if [ "$nextos_distro" = debian ] && is_debian_elts; then
@@ -4006,6 +4164,7 @@ mod_initrd_debian_kali() {
     postinst=var/lib/dpkg/info/netcfg.postinst
     get_function_content netcfg >$postinst
     get_ip_conf_cmd | insert_into_file $postinst after ": get_ip_conf_cmd"
+
     # cat $postinst
 
     # hack 4
@@ -4492,6 +4651,22 @@ build_ip_cmdline() {
         local ipv6_dns2='2001:4860:4860::8888'
     fi
 
+    # 用户指定 DNS
+    # 只覆盖用户提供的地址族，避免 IPv4-only 时把 IPv6 默认值清空
+    if [ -n "$dns" ]; then
+        local dns_v4 dns_v6
+        dns_v4=$(for s in $dns; do case "$s" in *:*) ;; *) echo "$s";; esac; done)
+        dns_v6=$(for s in $dns; do case "$s" in *:*) echo "$s";; esac; done)
+        if [ -n "$dns_v4" ]; then
+            ipv4_dns1=$(echo "$dns_v4" | sed -n 1p)
+            ipv4_dns2=$(echo "$dns_v4" | sed -n 2p)
+        fi
+        if [ -n "$dns_v6" ]; then
+            ipv6_dns1=$(echo "$dns_v6" | sed -n 1p)
+            ipv6_dns2=$(echo "$dns_v6" | sed -n 2p)
+        fi
+    fi
+
     # https://docs.siderolabs.com/talos/v1.14/reference/kernel#ip
     # https://www.kernel.org/doc/Documentation/filesystems/nfs/nfsroot.txt
     # 不从 /etc/resolv.conf 获取 DNS，因为它们可能指向 127.0.0.53，例如 networkd
@@ -4522,13 +4697,13 @@ get_ip_conf_cmd() {
 
     sh=/initrd-network.sh
     if is_found_ipv4_netconf && is_found_ipv6_netconf && [ "$ipv4_mac" = "$ipv6_mac" ]; then
-        echo "'$sh' '$ipv4_mac' '$ipv4_addr' '$ipv4_gateway' '$ipv6_addr' '$ipv6_gateway' '$is_in_china' '$ipv6_extra_addrs'"
+        echo "'$sh' '$ipv4_mac' '$ipv4_addr' '$ipv4_gateway' '$ipv6_addr' '$ipv6_gateway' '$is_in_china' '$ipv6_extra_addrs' '$dns'"
     else
         if is_found_ipv4_netconf; then
-            echo "'$sh' '$ipv4_mac' '$ipv4_addr' '$ipv4_gateway' '' '' '$is_in_china' ''"
+            echo "'$sh' '$ipv4_mac' '$ipv4_addr' '$ipv4_gateway' '' '' '$is_in_china' '' '$dns'"
         fi
         if is_found_ipv6_netconf; then
-            echo "'$sh' '$ipv6_mac' '' '' '$ipv6_addr' '$ipv6_gateway' '$is_in_china' '$ipv6_extra_addrs'"
+            echo "'$sh' '$ipv6_mac' '' '' '$ipv6_addr' '$ipv6_gateway' '$is_in_china' '$ipv6_extra_addrs' '$dns'"
         fi
     fi
 }
@@ -4688,24 +4863,8 @@ This script is outdated, please download reinstall.sh again.
     curl -Lo $initrd_dir/initrd-network.sh $confhome/initrd-network.sh
     chmod a+x $initrd_dir/trans.sh $initrd_dir/initrd-network.sh
 
-    # security 源也改用南京大学镜像
-    insert_into_file $initrd_dir/trans.sh after 'Modify Ubuntu' <<'EOF'
-        if is_in_china; then
-            for file in $os_dir/etc/apt/sources.list $os_dir/etc/apt/sources.list.d/ubuntu.sources; do
-                if [ -f "$file" ]; then
-                    sed -i 's/security.ubuntu.com/mirror.nju.edu.cn/' "$file"
-                fi
-            done
-        fi
-EOF
-    insert_into_file $initrd_dir/trans.sh after 'debian-security\.list' <<'EOF'
-                for file in $os_dir/etc/apt/mirrors/debian-security.list \
-                    $os_dir/etc/apt/sources.list $os_dir/etc/apt/sources.list.d/debian.sources; do
-                    if [ -f "$file" ]; then
-                        sed -i 's|security\.debian\.org/debian-security|mirror.nju.edu.cn/debian-security|' "$file"
-                    fi
-                done
-EOF
+    # 用户指定主机名/DNS 由 trans.sh / initrd-network.sh / debian.cfg 原生处理，
+    # 这里只通过 extra_* 内核参数传值，不再注入修改上游脚本
 
     # 保存配置
     mkdir -p $initrd_dir/configs
@@ -5164,6 +5323,9 @@ get_long_opts_linux() {
 user:|username:
 passwd:|password:
 ssh-key:|public-key:
+hostname:
+dns:
+mirror:
 ssh-port:
 web-port:|http-port:
 frpc-conf:|frpc-config:
@@ -5565,6 +5727,40 @@ EOF
         web_port=$2
         shift 2
         ;;
+    --hostname)
+        [ -n "$2" ] || error_and_exit "Need value for $1"
+        hostname=$(printf "%s" "$2" | trim)
+        is_hostname_valid "$hostname" || error_and_exit "Invalid $1 value: $2"
+        shift 2
+        ;;
+    --dns)
+        [ -n "$2" ] || error_and_exit "Need value for $1"
+        dns=$(printf "%s" "$2" | tr ',' ' ' | trim)
+        [ -n "$dns" ] || error_and_exit "Invalid $1 value: $2"
+        for s in $dns; do
+            is_dns_valid "$s" || error_and_exit "Invalid $1 value: $2"
+        done
+        # 探测 DNS 是否真的可用
+        for s in $dns; do
+            is_dns_alive "$s" ||
+                error_and_exit "DNS server not reachable: $s (指定的 DNS 无法连接)"
+        done
+        shift 2
+        ;;
+    --mirror)
+        [ -n "$2" ] || error_and_exit "Need value for $1"
+        mirror_host=$(printf "%s" "$2" | trim)
+        mirror_host=${mirror_host#http://}
+        mirror_host=${mirror_host#https://}
+        mirror_host=${mirror_host%/}
+        is_mirror_valid "$mirror_host" ||
+            error_and_exit "Invalid $1 value: $2 (只支持镜像主机名，例如 mirrors.sjtug.sjtu.edu.cn)"
+        cn_mirror=$mirror_host
+        mirror_custom=1
+        # 指定镜像时不再按国内外分流，一律使用该镜像
+        force_cn=1
+        shift 2
+        ;;
     --add-driver)
         [ -n "$2" ] || error_and_exit "Need value for $1"
 
@@ -5712,6 +5908,12 @@ redhat | centos | almalinux | rocky | fedora | ubuntu)
     fi
     ;;
 esac
+
+# 中科大镜像对自动化下载随机返回 403，云镜像安装会直接失败，提前拒绝
+# （传统安装走 apt 正常，不在限制范围）
+if is_use_cloud_image && [ "$cn_mirror" = mirrors.ustc.edu.cn ]; then
+    error_and_exit "中科大镜像不支持云镜像下载（随机返回 403），请换一个镜像或去掉 --mirror"
+fi
 
 # 检查内存
 # 会用到 wmic，因此要在设置国内 confhome 后使用
@@ -6067,6 +6269,15 @@ else
         echo "Password: $password"
     fi
     echo "SSH Port: $ssh_port"
+    if [ -n "$hostname" ]; then
+        echo "Hostname: $hostname"
+    fi
+    if [ -n "$dns" ]; then
+        echo "DNS: $(echo $dns | tr ' ' ',')"
+    fi
+    if [ -n "$mirror_custom" ]; then
+        echo "Mirror: $cn_mirror"
+    fi
     echo "WEB: $(get_http_log_url) (During installation only)"
 fi
 
