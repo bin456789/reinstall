@@ -86,10 +86,10 @@ Usage: $reinstall_____ anolis      7|8|23
                        centos      9|10
                        fnos        1
                        fygoos      1
-                       nixos       26.05
+                       nixos       26.11
                        fedora      44|45
                        debian      9|10|11|12|13
-                       alpine      3.21|3.22|3.23|3.24
+                       alpine      3.22|3.23|3.24|3.25
                        opensuse    16.0|16.1|tumbleweed
                        kali        last-snapshot|rolling
                        openeuler   20.03|22.03|24.03|26.09
@@ -2380,10 +2380,10 @@ verify_os_name() {
         'fnos        1' \
         'fygoos      1' \
         'fedora      44|45' \
-        'nixos       26.05' \
+        'nixos       26.11' \
         'debian      9|10|11|12|13' \
         'opensuse    16.0|16.1|tumbleweed' \
-        'alpine      3.21|3.22|3.23|3.24' \
+        'alpine      3.22|3.23|3.24|3.25' \
         'openeuler   20.03|22.03|24.03|26.09' \
         'ubuntu      18.04|20.04|22.04|24.04|26.04|26.10' \
         'kali        last-snapshot|rolling' \
@@ -4539,9 +4539,12 @@ is_need_web_viewer() {
 
 mod_initrd_alpine() {
     # hack 1 v3.19 和之前的 virt 内核需添加 ipv6 模块
+    # 3.25 modules.builtin 没有 ipv6 字样，modules.builtin.modinfo 有
     if virt_dir=$(ls -d $initrd_dir/lib/modules/*-virt 2>/dev/null); then
         ipv6_dir=$virt_dir/kernel/net/ipv6
-        if ! [ -f $ipv6_dir/ipv6.ko ] && ! grep -q ipv6 $initrd_dir/lib/modules/*/modules.builtin; then
+        if ! [ -f $ipv6_dir/ipv6.ko ] &&
+            ! grep -aq ipv6 $initrd_dir/lib/modules/*/modules.builtin &&
+            ! grep -aq ipv6 $initrd_dir/lib/modules/*/modules.builtin.modinfo; then
             mkdir -p $ipv6_dir
             modloop_file=$tmp/modloop_file
             modloop_dir=$tmp/modloop_dir
