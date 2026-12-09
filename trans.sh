@@ -10,7 +10,7 @@ set -eE
 
 # 用于判断 reinstall.sh 和 trans.sh 是否兼容
 # shellcheck disable=SC2034
-SCRIPT_VERSION=8E7C1F52-D04A-4B61-9C3E-2F6A1B7D5E90
+SCRIPT_VERSION=9A3D5C71-2B48-4E6F-8D93-6C1F4B7A2E50
 
 TRUE=0
 FALSE=1
@@ -596,8 +596,9 @@ extract_env_from_cmdline() {
     done
 
     # 如果空白则设置默认值
+    # windows 默认 Administrator（标准大小写），其它系统默认 root
     if [ "$distro" = windows ]; then
-        username=${username:-administrator}
+        username=${username:-Administrator}
     else
         username=${username:-root}
     fi
@@ -6622,39 +6623,65 @@ create_win_set_netconf_script() {
     target=$1
     info "Create win netconf script"
 
-    if is_staticv4 || is_staticv6 || should_add_ipv4_static_dns || should_add_ipv6_static_dns; then
+    # keep_netconf：即使当前是 DHCP，也把现在用着的地址写成静态
+    # 这样装好的 Windows 开机仍是同一个 IP，不会因为重新 DHCP 而失联
+    # 由 windows-set-netconf.bat 按 MAC 找到网卡后用 netsh 设置
+    want_ipv4=false
+    want_ipv6=false
+
+    if is_staticv4; then
+        want_ipv4=true
+    elif [ "$keep_netconf" = 1 ] && is_dhcpv4; then
+        want_ipv4=true
+    fi
+
+    if is_staticv6; then
+        want_ipv6=true
+    fi
+
+    if $want_ipv4 || $want_ipv6 || should_add_ipv4_static_dns || should_add_ipv6_static_dns; then
         get_netconf_to mac_addr
         echo "set mac_addr=$mac_addr" >$target
 
         # 生成静态 ipv4 配置
-        if is_staticv4; then
+        if $want_ipv4; then
             get_netconf_to ipv4_addr
             get_netconf_to ipv4_gateway
-            cat <<EOF >>$target
+            if [ -n "$ipv4_addr" ] && [ -n "$ipv4_gateway" ]; then
+                cat <<EOF >>$target
 set ipv4_addr=$ipv4_addr
 set ipv4_gateway=$ipv4_gateway
 EOF
+            else
+                warn "no ipv4 addr/gateway for $ethx, keep dhcp"
+                want_ipv4=false
+            fi
         fi
 
         # 生成静态 ipv6 配置
-        if is_staticv6; then
+        if $want_ipv6; then
             get_netconf_to ipv6_addr
             get_netconf_to ipv6_gateway
-            cat <<EOF >>$target
+            if [ -n "$ipv6_addr" ] && [ -n "$ipv6_gateway" ]; then
+                cat <<EOF >>$target
 set ipv6_addr=$ipv6_addr
 set ipv6_gateway=$ipv6_gateway
 EOF
+            else
+                want_ipv6=false
+            fi
         fi
 
         # 有 ipv4 但需设置 dns 的情况
-        if should_add_ipv4_static_dns; then
+        # DHCP 转静态时也要一起写，否则 Windows 没有 DNS
+        if $want_ipv4 || should_add_ipv4_static_dns; then
             cat <<EOF >>$target
 $(get_dns_list_for_win 4)
 EOF
         fi
 
         # 有 ipv6 但需设置 dns 的情况
-        if should_add_ipv6_static_dns; then
+        if $want_ipv6 || should_add_ipv6_static_dns; then
             cat <<EOF >>$target
 $(get_dns_list_for_win 6)
 EOF
@@ -6906,20 +6933,76 @@ get_windows_arch_from_windows_drive() {
     apk del hivex-perl
 }
 
+# intel 官网在 2025 年底改版，导致原来的抓取逻辑失效
+# 1. 不带 slug 的 /download/<id>.html 现在会 301 到 download-center/home.html，
+#    返回的页面里没有 downloadmirror 直链，抓取结果为空
+# 2. 只要 url 里带有任意 slug（例如 /download/<id>/download.html），
+#    仍然返回原来的下载页，页面里有 https://downloadmirror.intel.com/<mirror_id>/<file> 直链
+# 3. 原来抓取为空时 url=$(...) 返回码非 0，在 set -e 下脚本直接以
+#    "Line xxxx return 1" 退出，没有任何有用的提示
+# 4. intel 会删除旧版本的镜像文件（例如 27.8 的 764813 已返回 403），
+#    因此所有写死的直链在使用前都要检查是否真的存在
+# https://github.com/bin456789/reinstall/issues/702
 get_intel_download_url() {
     local id=$1
     local file_regex=$2
+    local url body urls
 
+    # 国内机器优先 cn 站，但 cn 站没有直链时仍然会尝试国际站
     if is_in_china; then
-        local url=https://www.intel.cn/content/www/cn/zh/download/$id.html
+        urls="https://www.intel.cn/content/www/cn/zh/download/$id/download.html
+https://www.intel.com/content/www/us/en/download/$id/download.html"
     else
-        local url=https://www.intel.com/content/www/us/en/download/$id.html
+        urls="https://www.intel.com/content/www/us/en/download/$id/download.html
+https://www.intel.cn/content/www/cn/zh/download/$id/download.html"
     fi
 
-    # 将双引号替换成换行符，使每个链接占一行
-    # intel 禁止了 wget 下载网页
-    wget -U curl/7.54.1 "$url" -O- | sed 's,",\n,g' |
-        grep -Eio -m1 "https://.+/$file_regex" | grep .
+    for url in $urls; do
+        # intel 禁止了 wget 下载网页，因此伪装成 curl
+        body=$(
+            wget -T 60 -U curl/7.54.1 -O- "$url" 2>/dev/null ||
+                curl -fsSL -m 60 -A curl/7.54.1 "$url" 2>/dev/null || true
+        )
+        [ -n "$body" ] || continue
+
+        # 将双引号替换成换行符，使每个链接占一行
+        if printf '%s\n' "$body" | sed 's,",\n,g' |
+            grep -Eio -m1 "https://.+/$file_regex" | grep .; then
+            return 0
+        fi
+    done
+
+    return 1
+}
+
+# intel 的下载直链是否真实存在
+# 文件不存在时 downloadmirror 会 302 到小写路径，再返回 403 xml
+is_intel_download_url_alive() {
+    local url=$1
+
+    [ -n "$url" ] || return 1
+
+    # 只接受 intel 官方下载站，避免被中间人换成别的文件
+    case "$url" in
+    https://downloadmirror.intel.com/*) ;;
+    *) return 1 ;;
+    esac
+
+    if command -v curl >/dev/null; then
+        curl -fsSL -m 60 -A curl/7.54.1 -r 0-0 -o /dev/null "$url" 2>/dev/null
+    else
+        wget -q --spider -T 60 -U curl/7.54.1 "$url" 2>/dev/null
+    fi
+}
+
+# 检查下载回来的文件是不是压缩包（zip）或自解压程序（exe）
+# aws waf 拦截时会下载到 html 页面，此时必须回退到浏览器下载
+is_zip_or_exe() {
+    local magic
+
+    [ -f "$1" ] || return 1
+    magic=$(head -c 2 "$1" | od -An -tx1 | tr -d ' \n' | tr 'A-F' 'a-f')
+    [ "$magic" = 504b ] || [ "$magic" = 4d5a ]
 }
 
 apk_add_from_edge() {
@@ -7497,7 +7580,8 @@ install_windows() {
             esac
         )
 
-        url=$(
+        # 候选 url 列表，按优先级排列
+        urls=$(
             case "$product_ver" in
             '7' | '2008 r2')
                 # 现在官网只有 25.0
@@ -7505,23 +7589,25 @@ install_windows() {
                 # 25.0 有部分文件是 sha256 签名
                 # 24.3 全部文件是 sha1 签名
                 # https://web.archive.org/web/20250405130938/https://www.intel.com/content/www/us/en/download/15590/29323/intel-network-adapter-driver-for-windows-7-final-release.html
-                echo https://downloadmirror.intel.com/18713/eng/prowin${arch_intel}legacy.exe
+                echo "https://downloadmirror.intel.com/18713/eng/prowin${arch_intel}legacy.exe"
                 ;;
             '8' | '8.1')
                 # 之前有 Intel® Network Adapter Driver for Windows 8* - Final Release ，版本 22.7.1
                 # 但已被删除，原因不明
                 # https://web.archive.org/web/20250501043104/https://www.intel.com/content/www/us/en/download/16765/intel-network-adapter-driver-for-windows-8-final-release.html
-                # 27.8 有 NDIS63 文件夹，意味着支持 Windows 8
-                # 27.8 相比 22.7.1，可能有些老设备不支持了，但我们不管了
-                echo https://downloadmirror.intel.com/764813/Wired_driver_27.8_${arch_intel}.zip
+                # 27.8 的 764813 已被 intel 删除（访问返回 403），改用后面的 28.0
+                # 28.0 同样有 NDIS63 文件夹，意味着支持 Windows 8
+                echo "https://downloadmirror.intel.com/772074/Wired_driver_28.0_${arch_intel}.zip"
+                echo "https://downloadmirror.intel.com/849483/Wired_driver_30.0.1_${arch_intel}.zip"
                 ;;
             '2012' | '2012 r2')
-                echo https://downloadmirror.intel.com/772074/Wired_driver_28.0_${arch_intel}.zip
+                echo "https://downloadmirror.intel.com/772074/Wired_driver_28.0_${arch_intel}.zip"
+                echo "https://downloadmirror.intel.com/849483/Wired_driver_30.0.1_${arch_intel}.zip"
                 ;;
             # 2016 2019 2022 2025 win10 win11
             *) case "${arch_intel}" in
                 32)
-                    echo https://downloadmirror.intel.com/849483/Wired_driver_30.0.1_${arch_intel}.zip
+                    echo "https://downloadmirror.intel.com/849483/Wired_driver_30.0.1_${arch_intel}.zip"
                     ;;
                 x64)
                     id=$(
@@ -7534,15 +7620,42 @@ install_windows() {
                         2025) echo 838943 ;;
                         esac
                     )
-                    get_intel_download_url "$id" "(Wired_driver|prowin).*${arch_intel}(legacy)?\.(zip|exe)"
+                    # 优先从官网下载页抓取最新版本
+                    get_intel_download_url "$id" "(Wired_driver|prowin).*${arch_intel}(legacy)?\.(zip|exe)" || true
+                    # 官网改版或抓取失败时使用固定直链兜底
+                    # 2026-12 实测 31.3 的 x64 包内含 WS2022、WS2025 的 inf
+                    echo "https://downloadmirror.intel.com/931387/Wired_driver_31.3_x64.zip"
+                    echo "https://downloadmirror.intel.com/849483/Wired_driver_30.0.1_x64.zip"
                     ;;
                 esac ;;
             esac
         )
 
-        # 注意 intel 禁止了 aria2 下载
-        # 还使用了 aws waf，要用浏览器通过 js 获取 aws-waf-token cookie 才能下载
-        download_via_browser "$url" $drv/intel.zip
+        # 逐项检查，使用第一个真实存在的 url
+        url=
+        for u in $urls; do
+            if is_intel_download_url_alive "$u"; then
+                url=$u
+                break
+            fi
+            warn "Intel driver file not found: $u"
+        done
+
+        [ -n "$url" ] || error_and_exit "Failed to get Intel NIC driver for Windows $product_ver ($arch_intel)."
+
+        info "Intel NIC driver: $url"
+
+        # 注意 intel 之前禁止了 aria2 下载，还使用了 aws waf
+        # 现在 downloadmirror 直链一般可以直接下载，因此先用 aria2（带 curl UA）下载，
+        # 如果拿到的是 html（被 waf 拦截）再回退到浏览器（通过 js 获取 aws-waf-token cookie）
+        rm -f "$drv/intel.zip"
+        if download "$url" "$drv/intel.zip" false true && is_zip_or_exe "$drv/intel.zip"; then
+            :
+        else
+            rm -f "$drv/intel.zip"
+            info "Fallback to browser download"
+            download_via_browser "$url" "$drv/intel.zip"
+        fi
 
         # inf 可能是 UTF-16 LE？因此用 rg 搜索
         # 用 busybox unzip 解压 win10 驱动时，路径和文件名会粘在一起
@@ -7629,6 +7742,7 @@ EOF
             compatible_ids="$compatible_ids|VEN_$ven&DEV_$dev&REV_$rev"
             compatible_ids="$compatible_ids|VEN_$ven&DEV_$dev"
 
+            matched=false
             while read -r min_ver ndis; do
                 if [ "$build_ver" -ge "$min_ver" ]; then
                     # 只支持 PE?
@@ -7643,10 +7757,14 @@ EOF
                         for inf in $infs; do
                             cp_drivers $inf
                         done
+                        matched=true
                         break
                     fi
                 fi
             done < <(echo "$min_support_map" | tac) # 倒序
+
+            # 找不到匹配的 inf 时给出提示，否则只会静默地不添加驱动
+            $matched || warn "No matching inf for $ethx in the Intel driver package."
         done
 
         apk del unzip ripgrep
@@ -8490,7 +8608,14 @@ EOF
 
         if [ -n "$id" ]; then
             local url
-            url=$(get_intel_download_url "$id" "SetupRST\.exe")
+            url=$(get_intel_download_url "$id" "SetupRST\.exe") || true
+
+            # 抓不到下载链接时不要中止整个安装：vmd 驱动不是必须的，
+            # 硬盘可能根本没接在 vmd 控制器上
+            if ! is_intel_download_url_alive "$url"; then
+                warn "Can't find Intel RST (VMD) driver url, skip adding vmd driver."
+                return 0
+            fi
 
             # 注意 intel 禁止了 aria2 下载
             download_via_browser $url $drv/SetupRST.exe
@@ -8524,6 +8649,8 @@ EOF
     # 修改应答文件
     apk add xmlstarlet
     download $confhome/windows.xml /tmp/autounattend.xml
+
+
     locale=$(get_selected_image_prop 'Default Language')
     use_default_rdp_port=$(is_need_change_rdp_port && echo false || echo true)
 

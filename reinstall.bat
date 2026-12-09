@@ -24,7 +24,7 @@ cd /d %~dp0
 rem 检查是否有管理员权限
 fltmc >nul 2>&1
 if errorlevel 1 (
-    echo Please run as administrator^^!
+    echo Please run as Administrator^^!
     exit /b
 )
 
