@@ -190,6 +190,9 @@ bash reinstall.sh anolis      7|8|23
 - `--ssh-port PORT` 修改 SSH 端口
 - `--web-port PORT` 修改 Web 端口（安装期间观察日志用）
 - `--frpc-config PATH` 添加 frpc 内网穿透，参数填配置文件的本地路径或 HTTP 链接
+- `--hostname HOSTNAME` 设置主机名
+- `--dns DNS` 设置 DNS，逗号或空格分隔，同时应用于安装环境和最终系统
+- `--mirror HOST` 指定国内镜像站的主机名，如 `mirrors.sjtug.sjtu.edu.cn`，指定后不再区分国内外；云镜像安装不支持中科大
 - `--no-cloud-kernel` 不使用云内核，避免部分机器黑屏/花屏，适用于 Debian、Ubuntu、Alpine、openSUSE
 - `--hold 1` 仅重启到安装环境，不运行安装，用于 SSH 登录验证网络连通性
 - `--hold 2` 安装结束后不重启，用于 SSH 登录修改系统内容，Debian/Kali 会挂载在 `/target`，其它系统会挂载在 `/os`

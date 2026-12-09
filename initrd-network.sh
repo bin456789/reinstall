@@ -13,6 +13,7 @@ ipv6_addr=$4
 ipv6_gateway=$5
 is_in_china=$6
 ipv6_extra_addrs=$7
+dns=$8
 
 DHCP_TIMEOUT=15
 DNS_FILE_TIMEOUT=5
@@ -684,6 +685,21 @@ if $ipv6_has_internet && ! $ipv6_has_internet_with_dns && $dhcpv6_or_slaac; then
 fi
 
 # TODO: 测试这个阶段的 slaac/dhcpv6 能不能自动获取 dns?
+
+# 用户指定 DNS 时覆盖 DHCP 获取的 DNS
+if [ -n "$dns" ]; then
+    log "Using user-specified DNS"
+    should_add_ipv4_static_dns=false
+    should_add_ipv6_static_dns=false
+    : >/etc/resolv.conf
+    for s in $dns; do
+        echo "nameserver $s" >>/etc/resolv.conf
+        case "$s" in
+        *:*) should_add_ipv6_static_dns=true ;;
+        *) should_add_ipv4_static_dns=true ;;
+        esac
+    done
+fi
 
 # 传参给 trans.start
 mkdir -p "/dev/netconf/$ethx"
