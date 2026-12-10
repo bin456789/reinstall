@@ -8887,11 +8887,14 @@ get_ubuntu_kernel_flavor() {
     *)
         # 只有 x86_64 有 vmware 内核
         # 22.04 在 proposed 里面，我们不使用
-        # 24.04 在 main 里面
-        # 26.04 目前没有
+        # 24.04/26.04 在 main 里面
+        # 26.10 目前没有
         # https://pkgs.org/download/linux-image-vmware
         # https://packages.ubuntu.com/linux-image-vmware
-        if is_virt_contains vmware && [ "$releasever" = 24.04 ] && [ "$(uname -m)" = x86_64 ]; then
+        if is_virt_contains vmware &&
+            is_ubuntu_lts &&
+            [ "$(echo "$releasever" | cut -d. -f1)" -ge 24 ] &&
+            [ "$(uname -m)" = x86_64 ]; then
             echo vmware
         elif is_virt; then
             echo virtual$hwe_suffix
