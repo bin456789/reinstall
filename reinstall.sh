@@ -14,8 +14,16 @@ confhome_cn=https://cnb.cool/bin456789/reinstall/-/git/raw/main
 cn_mirror=mirror.nju.edu.cn
 mirror_custom=
 
+# Windows 安装后沿用安装时的网络配置（DHCP 拿到的地址也写成静态）
+# 可用 --no-keep-netconf 关闭
+keep_netconf=1
+
 # 用于判断 reinstall.sh 和 trans.sh 是否兼容
-SCRIPT_VERSION=8E7C1F52-D04A-4B61-9C3E-2F6A1B7D5E90
+SCRIPT_VERSION=9A3D5C71-2B48-4E6F-8D93-6C1F4B7A2E50
+
+# --install-now：不写引导项、不 reboot，用 kexec 直接进入中间系统
+# 只能在 live / rescue 系统里用（此时目标盘没有被占用）
+install_now=false
 
 # 记录要用到的 windows 程序，运行时输出删除 \r
 WINDOWS_EXES='cmd powershell wmic reg diskpart netsh bcdedit mountvol'
@@ -116,12 +124,14 @@ Usage: $reinstall_____ anolis      7|8|23
                        [--ssh-port    PORT]
                        [--web-port    PORT]
                        [--frpc-config PATH]
+                       [--install-now]            (live/rescue only, kexec into install env, no bootloader, no reboot)
 
                        For Windows Only:
                        [--allow-ping]
                        [--rdp-port    PORT]
                        [--add-driver  INF_OR_DIR]  (only for iso installation)
                        [--no-auto-drivers]         (only for iso installation)
+                       [--no-keep-netconf]         (Windows keeps DHCP instead of the current static address)
 
                        For Linux Only:
                        [--hostname    HOSTNAME]
@@ -261,6 +271,52 @@ is_in_windows() {
 
 is_in_alpine() {
     [ -f /etc/alpine-release ]
+}
+
+# live / rescue 系统（GRML、Debian live、SystemRescue、Alpine live）的 / 是内存盘
+# 或者只读镜像（overlay/squashfs），重启后写入 / 的文件会消失
+is_live_os() {
+    local fstype
+
+    fstype=$(findmnt -n -o FSTYPE / 2>/dev/null | head -1)
+
+    case "$fstype" in
+    tmpfs | ramfs | overlay | squashfs | aufs) return 0 ;;
+    esac
+
+    # 兜底：live / rescue 系统的典型标记目录
+    if [ -d /run/live ] || [ -d /lib/live/mount ] || [ -d /run/initramfs/live ] ||
+        [ -e /etc/grml_version ] || [ -e /run/live/medium ]; then
+        return 0
+    fi
+
+    return 1
+}
+
+# --install-now：把下载好的内核/initrd 加载进内存
+# 随后 kexec -e 直接切换过去，不需要写引导项、不需要 efi 分区、也不需要 reboot
+kexec_load_nextos() {
+    info "install-now: kexec load"
+
+    if ! is_have_cmd kexec; then
+        (install_pkg kexec-tools) >&2 || true
+    fi
+
+    if ! is_have_cmd kexec; then
+        warn "kexec not found"
+        return 1
+    fi
+
+    if [ ! -f /reinstall-vmlinuz ]; then
+        warn "/reinstall-vmlinuz not found"
+        return 1
+    fi
+
+    if [ -f /reinstall-initrd ]; then
+        kexec -l /reinstall-vmlinuz --initrd=/reinstall-initrd --command-line="$cmdline"
+    else
+        kexec -l /reinstall-vmlinuz --command-line="$cmdline"
+    fi
 }
 
 is_use_cloud_image() {
@@ -2655,6 +2711,16 @@ install_pkg() {
             *) pkg="util-linux" ;;
             esac
             ;;
+        sfdisk)
+            case "$pkg_mgr" in
+            apt-get) pkg="fdisk" ;;
+            apk) pkg="util-linux-misc" ;;
+            *) pkg="util-linux" ;;
+            esac
+            ;;
+        mkfs.fat | mkfs.vfat)
+            pkg="dosfstools"
+            ;;
         hexdump)
             case "$pkg_mgr" in
             apt-get) pkg="bsdmainutils" ;;
@@ -3039,7 +3105,7 @@ prompt_username() {
     info "prompt username"
 
     if [ "$distro" = windows ]; then
-        default_username=administrator
+        default_username=Administrator
     else
         default_username=root
     fi
@@ -3178,6 +3244,16 @@ find_main_disk() {
         main_disk=$(printf "%s\n%s" "select volume $c" "uniqueid disk" | diskpart |
             tail -1 | awk '{print $NF}' | sed 's,[{}],,g')
     else
+        if [ -z "$xda" ] && is_live_os; then
+            # live / rescue 系统的 / 不是块设备（overlay/squashfs），无法按 / 推断主硬盘
+            # 优先用 efi 分区所在的磁盘，保证引导文件和安装目标在同一块盘
+            if [ -n "${efi_dir:-}" ] && [ -d "$efi_dir" ]; then
+                xda=$(lsblk -rno PKNAME "$(findmnt -T "$efi_dir" -no SOURCE)" 2>/dev/null | head -1) || true
+            fi
+            # 否则按磁盘类型和容量挑选：nvme > virtio/xen > sata/scsi/iscsi > sdcard
+            [ -n "$xda" ] || xda=$(select_install_disk) || true
+        fi
+
         if [ -z "$xda" ]; then
             # centos7下测试     lsblk --inverse $mapper | grep -w disk     grub2-probe -t disk /
             # 跨硬盘btrfs       只显示第一个硬盘                            显示两个硬盘
@@ -3498,6 +3574,350 @@ add_efi_entry_in_windows() {
     bcdedit /set '{fwbootmgr}' bootsequence $id
 }
 
+# 返回分区的文件系统类型（vfat / ntfs / ...）
+get_part_fs_type() {
+    local part=$1
+
+    if is_have_cmd blkid; then
+        blkid -o value -s TYPE "$part" 2>/dev/null | head -1
+    elif is_have_cmd lsblk; then
+        lsblk -rno FSTYPE "$part" 2>/dev/null | head -1
+    fi
+}
+
+# 分区表里的类型是不是 EFI System Partition
+# GPT: C12A7328-F81F-11D2-BA4B-00A0C93EC93B
+# MBR: 0xef
+is_efi_part_type() {
+    local part=$1
+    local type
+
+    if is_have_cmd lsblk; then
+        type=$(lsblk -rno PARTTYPE "$part" 2>/dev/null | head -1) || true
+        [ "$type" = c12a7328-f81f-11d2-ba4b-00a0c93ec93b ] && return 0
+    fi
+
+    if is_have_cmd blkid; then
+        type=$(blkid -o udev "$part" 2>/dev/null | grep '^ID_PART_ENTRY_TYPE=' | cut -d= -f2) || true
+        case "$type" in
+        c12a7328-f81f-11d2-ba4b-00a0c93ec93b | 0xef | 0xEF | ef | EF) return 0 ;;
+        esac
+    fi
+
+    return 1
+}
+
+# 把候选分区挂载到 $2，并确认它确实是 efi 分区
+# 判断依据：有 EFI 目录，或者分区表类型是 ESP（新建的空 ESP 没有 EFI 目录）
+# 先只读挂载试探，确认后再以可写方式挂载，避免写坏其它 fat 分区
+mount_efi_partition() {
+    local part=$1
+    local mnt=$2
+    local out=
+
+    mkdir -p "$mnt"
+
+    if ! out=$(mount -o ro -t vfat "$part" "$mnt" 2>&1); then
+        modprobe vfat 2>/dev/null || true
+        if ! out=$(mount -o ro -t vfat "$part" "$mnt" 2>&1); then
+            # 有些系统没有独立的 vfat 模块，让内核自动识别
+            if ! out=$(mount -o ro "$part" "$mnt" 2>&1); then
+                warn "can't mount $part: $out"
+                return 1
+            fi
+        fi
+    fi
+
+    if [ ! -d "$mnt/EFI" ] && ! is_efi_part_type "$part"; then
+        umount "$mnt" 2>/dev/null || true
+        return 1
+    fi
+
+    umount "$mnt" 2>/dev/null || true
+
+    if ! out=$(mount -t vfat "$part" "$mnt" 2>&1); then
+        warn "can't mount $part writable: $out"
+        return 1
+    fi
+}
+
+# 磁盘类型名称，只用于日志
+get_disk_type_name() {
+    case "$1" in
+    nvme*) echo nvme ;;
+    vd*) echo virtio ;;
+    xvd*) echo xen ;;
+    sd*) echo scsi ;;
+    mmcblk*) echo sdcard ;;
+    dasd*) echo dasd ;;
+    *) echo other ;;
+    esac
+}
+
+# 磁盘优先级：nvme > virtio/xen > sata/scsi/iscsi/usb > sdcard > 其它
+get_disk_type_rank() {
+    case "$1" in
+    nvme*) echo 10 ;;
+    vd* | xvd*) echo 20 ;;
+    sd*) echo 30 ;;
+    mmcblk*) echo 40 ;;
+    dasd*) echo 50 ;;
+    *) echo 60 ;;
+    esac
+}
+
+human_size() {
+    awk -v b="${1:-0}" 'BEGIN {
+        n = split("B KiB MiB GiB TiB PiB", u, " ")
+        i = 1
+        while (b >= 1024 && i < n) { b /= 1024; i++ }
+        if (i == 1) printf "%d%s", b, u[i]; else printf "%.1f%s", b, u[i]
+    }'
+}
+
+# live / rescue 系统所在的磁盘，绝对不能格式化
+get_live_medium_disks() {
+    local mp src disk
+
+    for mp in / /run/live/medium /lib/live/mount/medium /run/initramfs/live /live/image /cdrom /media/cdrom; do
+        src=$(findmnt -n -o SOURCE "$mp" 2>/dev/null | head -1) || true
+
+        case "$src" in
+        /dev/*) ;;
+        *) continue ;;
+        esac
+
+        disk=$(lsblk -rno PKNAME "$src" 2>/dev/null | head -1) || true
+        [ -n "$disk" ] || disk=$(basename "$src")
+        echo "$disk"
+    done
+}
+
+# 选择要安装的磁盘
+# 顺序：nvme > virtio/xen > sata/scsi/iscsi > sdcard > 其它
+# 同一类型里：容量大的优先，其次是有 ntfs 分区（原 Windows 系统盘）的
+select_install_disk() {
+    local disk size rank ntfs rm_flag cand best live_disks part fs
+
+    live_disks=" $(get_live_medium_disks | sort -u | tr '\n' ' ') "
+
+    cand=$(
+        for disk in $(ls /sys/block/ | grep -Ev '^(loop|ram|zram|sr|nbd|dm-|md|fd)'); do
+            [ -f "/sys/block/$disk/size" ] || continue
+
+            # live 介质所在的磁盘
+            case "$live_disks" in
+            *" $disk "*) continue ;;
+            esac
+
+            size=$(cat "/sys/block/$disk/size" 2>/dev/null) || true
+            size=${size:-0}
+
+            # 小于 4GiB 的磁盘不考虑
+            [ "$size" -ge 8388608 ] || continue
+
+            rank=$(get_disk_type_rank "$disk")
+
+            # 可移动磁盘（live U 盘等）优先级最低
+            rm_flag=0
+            if [ "$(cat "/sys/block/$disk/removable" 2>/dev/null)" = 1 ]; then
+                rm_flag=1
+            fi
+
+            ntfs=0
+            for part in /sys/block/$disk/$disk*; do
+                [ -d "$part/partition" ] || continue
+                fs=$(get_part_fs_type "/dev/${part##*/}") || true
+                if [ "$fs" = ntfs ]; then
+                    ntfs=1
+                    break
+                fi
+            done
+
+            # size 换算成 MiB，避免数字太大
+            printf '%s %s %s %s %s\n' "$rank" "$rm_flag" "$((size / 2048))" "$ntfs" "$disk"
+        done | sort -k1,1n -k2,2n -k3,3nr -k4,4nr
+    )
+
+    best=$(printf '%s\n' "$cand" | head -1 | awk 'NF {print $5}') || true
+    [ -n "$best" ] || return 1
+    echo "$best"
+}
+
+# live / rescue 系统里没有可用的 efi 分区时，把目标磁盘做成 GPT + ESP
+# ESP 至少 4GiB（磁盘较小时退让），方便放内核、initrd
+create_esp_in_rescue_mode() {
+    local disk size_sectors esp_mb part i
+
+    if [ -n "$xda" ]; then
+        disk=$xda
+    else
+        disk=$(select_install_disk) || {
+            warn "can't find a disk to install"
+            return 1
+        }
+        xda=$disk
+    fi
+
+    if [ ! -b "/dev/$disk" ]; then
+        warn "/dev/$disk is not a block device"
+        return 1
+    fi
+
+    size_sectors=$(cat "/sys/block/$disk/size" 2>/dev/null) || true
+    size_sectors=${size_sectors:-0}
+
+    # ESP 大小：默认 4GiB，磁盘太小的时候退让
+    if [ "$size_sectors" -ge 41943040 ]; then # >= 20GiB
+        esp_mb=4096
+    elif [ "$size_sectors" -ge 16777216 ]; then # >= 8GiB
+        esp_mb=1024
+    else
+        esp_mb=512
+    fi
+
+    echo >&2
+    warn false "rescue mode: /dev/$disk will be formatted"
+    echo "  disk:   /dev/$disk ($(get_disk_type_name "$disk"), $(human_size $((size_sectors * 512))))" >&2
+    echo "  layout: GPT + ESP ${esp_mb}MiB" >&2
+    echo "  press Ctrl+C to abort" >&2
+    for i in 5 4 3 2 1; do
+        echo "  $i" >&2
+        sleep 1
+    done
+
+    if ! is_have_cmd sfdisk; then
+        (install_pkg fdisk) >&2 || true
+    fi
+    if ! is_have_cmd sfdisk; then
+        warn "sfdisk not found"
+        return 1
+    fi
+
+    if ! is_have_cmd mkfs.fat && ! is_have_cmd mkfs.vfat; then
+        (install_pkg mkfs.fat) >&2 || true
+    fi
+
+    # 卸载该磁盘上已挂载的分区
+    for part in /sys/block/$disk/$disk*; do
+        [ -d "$part/partition" ] || continue
+        part=/dev/${part##*/}
+        if findmnt -S "$part" >/dev/null 2>&1; then
+            umount "$part" 2>/dev/null || umount -l "$part" 2>/dev/null || true
+        fi
+    done
+
+    wipefs -a "/dev/$disk" >/dev/null 2>&1 || true
+
+    if ! printf 'label: gpt\nstart=1MiB, size=%sMiB, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B\n' "$esp_mb" |
+        sfdisk --quiet --wipe always "/dev/$disk"; then
+        warn "sfdisk failed on /dev/$disk"
+        return 1
+    fi
+
+    sync
+    if is_have_cmd partprobe; then
+        partprobe "/dev/$disk" 2>/dev/null || true
+    fi
+    udevadm settle 2>/dev/null || sleep 2
+
+    case "$disk" in
+    *[0-9]) part=/dev/${disk}p1 ;;
+    *) part=/dev/${disk}1 ;;
+    esac
+
+    for i in 1 2 3 4 5; do
+        [ -b "$part" ] && break
+        sleep 1
+    done
+
+    if [ ! -b "$part" ]; then
+        warn "partition $part did not appear"
+        return 1
+    fi
+
+    if is_have_cmd mkfs.fat; then
+        mkfs.fat -F 32 -n EFI "$part" >&2
+    elif is_have_cmd mkfs.vfat; then
+        mkfs.vfat -F 32 -n EFI "$part" >&2
+    else
+        warn "mkfs.fat / mkfs.vfat not found"
+        return 1
+    fi
+
+    # /efi 可能之前已经挂载了别的 efi 分区（例如 FORCE_CREATE_ESP=1 时）
+    if findmnt -M /efi >/dev/null 2>&1; then
+        umount /efi 2>/dev/null || umount -l /efi 2>/dev/null || true
+    fi
+
+    mkdir -p /efi
+
+    if ! mount -t vfat "$part" /efi 2>/dev/null; then
+        warn "can't mount $part to /efi"
+        return 1
+    fi
+
+    mkdir -p /efi/EFI/reinstall
+
+    info "esp ready: $part -> /efi"
+}
+
+# live / rescue 系统（GRML、Debian live、SystemRescue 等）默认不会挂载硬盘上的
+# efi 分区，导致 is_efi 为真却找不到 ESP。这里自己从磁盘里找出来并挂载
+# 成功时输出挂载点（/efi）
+mount_efi_partitions_in_linux() {
+    local disk part fs mnt=/efi
+    local disks= disks_fallback= has_ntfs
+
+    is_have_cmd blkid || install_pkg lsblk >&2 || true
+
+    for disk in $(ls /sys/block/ | grep -Ev '^(loop|sr|nbd|ram|zram)$'); do
+        # 可移动磁盘（live U 盘）放到最后，避免把引导文件写到 U 盘上
+        if [ "$(cat /sys/block/$disk/removable 2>/dev/null)" = 1 ]; then
+            disks_fallback="$disks_fallback $disk"
+            continue
+        fi
+
+        # 有 ntfs 分区的磁盘（原来的 Windows 系统盘）最优先
+        has_ntfs=false
+        for part in /sys/block/$disk/$disk*; do
+            [ -d "$part/partition" ] || continue
+            if [ "$(get_part_fs_type "/dev/${part##*/}")" = ntfs ]; then
+                has_ntfs=true
+                break
+            fi
+        done
+        if $has_ntfs; then
+            disks="$disk $disks"
+        else
+            disks="$disks $disk"
+        fi
+    done
+
+    for disk in $disks $disks_fallback; do
+        for part in /sys/block/$disk/$disk*; do
+            # 只要分区，不要整盘
+            [ -d "$part/partition" ] || continue
+
+            part=/dev/${part##*/}
+
+            # 已经挂载的跳过，由 findmnt 分支处理
+            findmnt -S "$part" >/dev/null 2>&1 && continue
+
+            fs=$(get_part_fs_type "$part")
+            [ "$fs" = vfat ] || continue
+
+            if mount_efi_partition "$part" "$mnt"; then
+                info "mounted efi partition: $part -> $mnt"
+                printf '%s\n' "$mnt"
+                return 0
+            fi
+        done
+    done
+
+    return 1
+}
+
 get_maybe_efi_dirs_in_linux() {
     # 不从 fstab 查找，因为极端情况下可能只用 systemd mount
     # arch云镜像efi分区挂载在/efi，且使用 autofs，mount 命令会有两个 /efi 条目
@@ -3510,19 +3930,28 @@ get_maybe_efi_dirs_in_linux() {
 
     efi_dirs=$(
         for dir in $root_dirs; do
-            # 只显示有 efi 文件的
-            # -quit 表示找到第一个 *.efi 就立即退出 find
             if [ -d "$dir" ]; then
-                find "$dir" -type f -iname "*.efi" -exec printf '%s\n' "$dir" \; -quit
+                # /efi 和 /boot/efi 是用户或系统明确挂载的 efi 分区，直接认可
+                # /boot 也可能只是普通分区，必须有 efi 文件才算
+                # -quit 表示找到第一个 *.efi 就立即退出 find
+                if [ -d "$dir/EFI" ]; then
+                    printf '%s\n' "$dir"
+                elif [ "$dir" != /boot ]; then
+                    printf '%s\n' "$dir"
+                else
+                    find "$dir" -type f -iname "*.efi" -exec printf '%s\n' "$dir" \; -quit
+                fi
             fi
         done
     )
 
+    # live / rescue 系统不会自动挂载 efi 分区，需要自己挂载
     if [ -z "$efi_dirs" ]; then
-        error_and_exit "Can't find efi partition."
+        efi_dirs=$(mount_efi_partitions_in_linux) || efi_dirs=
     fi
 
-    echo "$efi_dirs"
+    # 找不到时输出空，由调用者决定是否报错
+    [ -z "$efi_dirs" ] || echo "$efi_dirs"
 }
 
 get_disk_by_part() {
@@ -3580,8 +4009,14 @@ add_efi_entry_in_linux() {
 
     # 只取第一个
     # 因为不用关心是否为 efi 分区，只要是 fat/vfat 格式的分区即可添加到引导
-    # 这里用了管道导致 get_maybe_efi_dirs_in_linux 里面的 error_and_exit 不生效
-    efi_part=$(get_maybe_efi_dirs_in_linux | head -1 | grep .)
+    # 注意这里用了管道，管道只返回最后一条命令的状态，因此要自己判断是否为空
+    efi_part=$(get_maybe_efi_dirs_in_linux | head -1 | grep .) || true
+    if [ -z "$efi_part" ]; then
+        error_and_exit "Can't find efi partition.
+If you are running this script from a live / rescue system (GRML, Debian live, ...),
+mount your EFI system partition to /efi first, for example:
+  mkdir -p /efi && mount /dev/nvme0n1p1 /efi"
+    fi
     dist_dir=$efi_part/EFI/reinstall
     basename=$(basename $source)
     download_or_copy_file "$source" "$dist_dir/$basename"
@@ -3919,6 +4354,7 @@ build_extra_cmdline() {
     # https://salsa.debian.org/installer-team/rootskel/-/blob/master/src/lib/debian-installer-startup.d/S02module-params?ref_type=heads
     for key in confhome hold force_boot_mode force_cn cloud_image no_cloud_kernel main_disk \
         force_old_windows_setup no_auto_drivers no_lockout_threshold \
+        keep_netconf \
         elts deb_mirror \
         username ssh_port rdp_port web_port web_path allow_ping hostname dns; do
         value=${!key}
@@ -5084,8 +5520,15 @@ remove_exist_reinstall_efi_dir() {
     if is_in_windows; then
         dirs=$(get_efi_dir_in_windows)
     else
-        dirs=$(get_maybe_efi_dirs_in_linux)
+        dirs=$(get_maybe_efi_dirs_in_linux) || dirs=
     fi
+
+    # 找不到 efi 分区时直接返回，否则下面的 find 会变成 find . 去搜索当前目录
+    if [ -z "$dirs" ]; then
+        info "no efi partition, skip"
+        return 0
+    fi
+
     # 后期可能会将 reinstall-vmlinuz 和 reinstall-initrd 放到 efi 分区下
     # 因此也删除它们
     for dir in $dirs; do
@@ -5110,6 +5553,15 @@ remove_exist_reinstall_efi_dir() {
 # efi文件夹    efi分区的/EFI/reinstall/                  /cygdrive/a/EFI/reinstall/
 
 init_bootloader_facts() {
+    if $install_now; then
+        # --install-now：用 kexec 直接进入中间系统
+        # 不需要写引导项，也不需要 efi 分区
+        info "install-now: skip bootloader detection"
+        target_cfg=
+        efi_dir=
+        return 0
+    fi
+
     if is_in_windows; then
         # windows
         if is_efi; then
@@ -5120,7 +5572,27 @@ init_bootloader_facts() {
     else
         # linux
         if is_efi; then
+            # 注意这里用了管道，管道只返回最后一条命令的状态，因此要自己判断是否为空
             efi_dir=$(get_maybe_efi_dirs_in_linux | head -1)
+            if [ "${FORCE_CREATE_ESP:-0}" = 1 ] && is_live_os; then
+                # 强制在 live / rescue 环境重建 ESP（会格式化目标磁盘）
+                efi_dir=/efi
+                need_create_esp=true
+                warn "FORCE_CREATE_ESP=1: the install disk will be reformatted"
+            elif [ -z "$efi_dir" ] && is_live_os; then
+                # live / rescue 系统（GRML 等）找不到可用的 efi 分区
+                # 先记下来，等真正要写引导文件时再把目标盘做成 GPT + ESP，
+                # 避免还没验证 ISO、还没下载任何东西就把磁盘格式化了
+                efi_dir=/efi
+                need_create_esp=true
+                warn "no efi partition found, will create one on the install disk"
+            fi
+            if [ -z "$efi_dir" ]; then
+                error_and_exit "Can't find efi partition.
+If you are running this script from a live / rescue system (GRML, Debian live, ...),
+mount your EFI system partition to /efi first, for example:
+  mkdir -p /efi && mount /dev/nvme0n1p1 /efi"
+            fi
             target_cfg=$efi_dir/EFI/reinstall/grub.cfg
         else
             local_bootloader_type=$(get_local_bootloader_type)
@@ -5231,7 +5703,7 @@ remove_exist_reinstall() {
 
     # efi 和 windows 环境下，使用外部 grub
     # 可以完全删除 grub.cfg
-    if is_efi || is_in_windows; then
+    if [ -n "$target_cfg" ] && { is_efi || is_in_windows; }; then
         rm -f "$target_cfg"
     fi
 
@@ -5251,7 +5723,7 @@ remove_exist_reinstall() {
             fi
         fi
     else
-        if is_efi; then
+        if is_efi && ! $install_now; then
             # efi
 
             # 题外话
@@ -5313,6 +5785,7 @@ help
 debug
 force-cn
 commit:
+install-now
 EOF
 }
 
@@ -5366,6 +5839,8 @@ frpc-conf:|frpc-config:
 hold:
 boot-wim:
 target-disk:
+keep-netconf
+no-keep-netconf
 force-boot-mode:
 force-old-windows-setup:
 EOF
@@ -5465,7 +5940,7 @@ fi
 if is_in_windows; then
     # 64位系统 + 32位cmd/cygwin，运行 openfiles 报错：目标系统必须运行 32 位的操作系统
     if ! fltmc >/dev/null 2>&1; then
-        error_and_exit "Please run as administrator."
+        error_and_exit "Please run as Administrator."
     fi
 else
     if [ "$EUID" -ne 0 ]; then
@@ -5489,6 +5964,14 @@ if is_secure_boot_enabled; then
 fi
 
 # 整理参数
+
+# --install-now 要在 init_bootloader_facts 之前就生效
+# 第一遍扫描之后 $@ 已经被清空，因此这里先粗扫一遍原始参数
+for arg in "$@"; do
+    if [ "$arg" = --install-now ]; then
+        install_now=true
+    fi
+done
 
 # 第一遍扫描
 # 验证要安装的系统和版本
@@ -5595,6 +6078,18 @@ while true; do
         fi
         hold=$2
         shift 2
+        ;;
+    --install-now)
+        install_now=true
+        shift
+        ;;
+    --keep-netconf)
+        keep_netconf=1
+        shift
+        ;;
+    --no-keep-netconf)
+        keep_netconf=0
+        shift
         ;;
     --frpc-conf | --frpc-config)
         [ -n "$2" ] || error_and_exit "Need value for $1"
@@ -5863,28 +6358,43 @@ done
 # 检查必须的参数
 verify_os_args
 
+# --install-now 的限制
+if $install_now; then
+    if ! is_live_os; then
+        error_and_exit "--install-now is only supported on a live / rescue system (GRML, Debian live, ...).
+On an installed system the target disk is in use, use the normal mode instead."
+    fi
+    if is_netboot_xyz || [ "$distro" = talos ]; then
+        error_and_exit "--install-now does not support $distro."
+    fi
+fi
+
 # 用户名密码
 if ! { is_netboot_xyz || [ "$distro" = talos ]; }; then
-    need_prompt_username=false
-    need_prompt_password=false
+    # 不再询问用户名
+    # windows 默认使用内置的 Administrator，其它系统默认 root
+    # 需要其它用户名时用 --username 指定
     if [ -z "$username" ]; then
-        need_prompt_username=true
+        if [ "$distro" = windows ]; then
+            default_username=Administrator
+        else
+            default_username=root
+        fi
+        username=$default_username
     fi
+    assert_username_valid
+
+    need_prompt_password=false
     if [ -z "$password" ] && [ -z "$ssh_keys" ]; then
         need_prompt_password=true
     fi
 
     # 提示
-    if $need_prompt_username || $need_prompt_password; then
+    if $need_prompt_password; then
         case "$distro" in
         dd) show_dd_tips ;;
         fnos) show_fnos_tips ;;
         esac
-    fi
-
-    # 用户名
-    if $need_prompt_username; then
-        prompt_username
     fi
 
     # 密码
@@ -5956,6 +6466,12 @@ fi
 remove_exist_reinstall
 # trap 'reset_and_exit true' SIGINT
 
+# live / rescue 系统没有可用的 efi 分区时，在这里把目标盘做成 GPT + ESP
+# 此时 ISO 已经验证过、内核即将下载，属于"确实要装"的阶段
+if [ -n "$need_create_esp" ]; then
+    create_esp_in_rescue_mode || error_and_exit "Failed to prepare disk in rescue mode."
+fi
+
 # 下载 netboot.xyz / 内核
 # shellcheck disable=SC2154
 if is_netboot_xyz; then
@@ -6008,7 +6524,7 @@ if is_need_boot_vmlinuz; then
         # linux efi 使用外部 grub，因为
         # 1. 原系统 grub 可能没有去除 aarch64 内核 magic number 校验
         # 2. 原系统可能不是用 grub
-        if is_efi; then
+        if is_efi && [ -n "$target_cfg" ]; then
             install_grub_linux_efi
         fi
     fi
@@ -6047,6 +6563,13 @@ if is_need_boot_vmlinuz; then
     initrd=${dir}reinstall-initrd
     firmware=${dir}reinstall-firmware
 
+    # live / rescue 系统的 / 是内存盘，重启后 /reinstall-vmlinuz 会消失
+    # grub 用 search --file 查找 /reinstall-vmlinuz，因此要把它也复制到 efi 分区
+    if is_efi && is_live_os && [ -n "${efi_dir:-}" ] && [ -d "$efi_dir" ]; then
+        info "copying boot files to $efi_dir"
+        cp_boot_files_to_dir "$efi_dir"
+    fi
+
     # 设置 linux initrd 命令
     if is_use_local_extlinux; then
         linux_cmd=LINUX
@@ -6072,13 +6595,24 @@ if is_need_boot_vmlinuz; then
         fi
         build_cmdline
 
+        # --install-now：先把内核加载进内存，成功后才跳过写引导项
+        if $install_now; then
+            if ! kexec_load_nextos; then
+                error_and_exit "kexec load failed.
+--install-now needs a working kexec (secure boot must be disabled, and the kernel
+must support kexec). Run again without --install-now to use the normal bootloader flow."
+            fi
+        fi
+
         initrds="$initrd"
         if is_use_firmware; then
             initrds+=" $firmware"
         fi
     fi
 
-    if is_use_local_extlinux; then
+    if [ -z "$target_cfg" ]; then
+        info "install-now: skip boot entry"
+    elif is_use_local_extlinux; then
         info extlinux
         echo "$target_cfg"
         extlinux_dir="$(dirname "$target_cfg")"
@@ -6212,7 +6746,9 @@ ssh_port=${ssh_port:-22}
 rdp_port=${rdp_port:-3389}
 web_port=${web_port:-80}
 
-if [ "$distro" = netboot.xyz ] || [ "$distro" = talos ]; then
+if $install_now; then
+    info "install-now: no reboot needed"
+elif [ "$distro" = netboot.xyz ] || [ "$distro" = talos ]; then
     :
 elif [ "$distro" = alpine ] && [ "$hold" = 1 ]; then
     info "Alpine Live OS"
@@ -6247,6 +6783,13 @@ elif [ "$distro" = windows ]; then
     echo "RDP Port: $rdp_port"
     echo "SSH Port: $ssh_port (During installation only)"
     echo "WEB: $(get_http_log_url) (During installation only)"
+    if [ "$keep_netconf" = 1 ] && is_found_ipv4_netconf; then
+        echo "Network: $ipv4_addr via $ipv4_gateway (kept as static in Windows)"
+    elif [ "$keep_netconf" = 1 ]; then
+        echo "Network: dhcp (no ipv4 info found)"
+    else
+        echo "Network: dhcp"
+    fi
 
 elif [ "$distro" = dd ]; then
     echo "Username: $username (During installation only)"
@@ -6341,3 +6884,10 @@ else
     warn false '**********************************'
 fi
 echo
+
+# --install-now：不 reboot，直接 kexec 进入中间系统
+if $install_now; then
+    info "install-now: switching to the installation environment"
+    kexec -e
+    error_and_exit "kexec -e failed, please reboot manually."
+fi

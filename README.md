@@ -142,6 +142,30 @@ certutil -urlcache -f -split https://cnb.cool/bin456789/reinstall/-/git/raw/main
 - Windows 下先运行 `cmd`，再运行 `reinstall.bat ...`
   - 如果参数中的链接包含特殊字符，要用 `""` 将链接包裹起来，不能用 `''`
 
+### 免重启进入安装环境（`--install-now`）
+
+常规流程是「写入引导项 → 重启 → 进入 Alpine 中间系统 → 安装」。在**救援系统**
+（GRML、Debian Live、SystemRescue 等）里这套流程还需要 ESP 分区、grub 和 efibootmgr，
+并且要多一次冷重启。
+
+`--install-now` 让脚本把内核和 initrd 用 `kexec` 直接载入内存并热切换，跳过整个引导项环节：
+
+```bash
+bash reinstall.sh windows \
+     --image-name "Windows Server 2022 SERVERDATACENTER" \
+     --iso "https://example.com/windows.iso" \
+     --password "myPassword" \
+     --target-disk /dev/nvme0n1 \
+     --install-now
+```
+
+- 只能在 **live / rescue 系统**里使用（根文件系统是 `overlay` / `tmpfs` / `squashfs`）；
+  已安装的系统里目标盘正在使用，不允许
+- 不需要 ESP 分区，也不写 grub 配置和 UEFI 启动项，不重启
+- 脚本会先 `kexec -l` 把内核载入内存，**加载成功才**跳过引导项；加载失败会报错并提示去掉该参数
+- 需要关闭 Secure Boot（脚本本来就有此要求），`netboot.xyz` / `talos` 不支持（它们不引导 vmlinuz）
+- 注意：磁盘仍会在安装阶段被重新分区，数据一样会被清除
+
 ### 功能 1: 安装 <img width="16" height="16" src="https://www.kernel.org/theme/images/logos/favicon.png" /> Linux
 
 > [!CAUTION]
@@ -150,7 +174,7 @@ certutil -urlcache -f -split https://cnb.cool/bin456789/reinstall/-/git/raw/main
 >
 > 如果不小心运行了脚本，可以在重启前运行 `bash reinstall.sh reset` 取消重装
 
-- 脚本会提示输入用户名和密码，不输入则使用 `root` 和随机密码
+- 脚本不再询问用户名，默认使用 `root`；只提示输入密码，不输入则使用随机密码
 - 不输入版本号则安装最新版
 - 最大化利用磁盘空间：不含 boot 和 swap 分区
 - 自动根据机器类型和商家安装优化内核
@@ -361,10 +385,10 @@ bash reinstall.sh talos
 >
 > 如果不小心运行了脚本，可以在重启前运行 `bash reinstall.sh reset` 取消重装
 
-- 脚本会提示输入用户名和密码，不输入则使用 `administrator` 和随机密码
+- 脚本不再询问用户名，Windows 默认使用内置的 `Administrator`（Linux 为 `root`）；只提示输入密码，不输入则使用随机密码
 - 如果远程登录失败，请尝试在用户名前添加 `.\`，例如 `.\administrator`
 - 少数语言的系统管理员账号不是 `administrator` [详情](https://learn.microsoft.com/archive/technet-wiki/13813.localized-names-for-administrator-account-in-windows#list-of-languages-that-localize-the-administrator-account-name)
-- 静态机器会自动配置好 IP，可能首次开机几分钟后才生效
+- 安装后会沿用当前机器的网络配置（即使是 DHCP 获取的地址也会写成静态）；需要保持 DHCP 时使用 `--no-keep-netconf`
 - 支持任意语言的 ISO
 - 自动绕过 Windows 11 硬件限制
 
