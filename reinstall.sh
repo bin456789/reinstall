@@ -5657,9 +5657,14 @@ EOF
             exit 1
         }
 
-        # https://manpages.debian.org/testing/openssh-server/authorized_keys.5.en.html#AUTHORIZED_KEYS_FILE_FORMAT
+        # ssh -Q key
+        # https://github.com/alpinelinux/alpine-conf/blob/master/setup-user.in#L31
+        # https://man.openbsd.org/sshd#AUTHORIZED_KEYS_FILE_FORMAT
+        # 根据官方文档，第一列 options 字段可选
+        # Public keys consist of the following space-separated fields: options, keytype, base64-encoded key, comment.
+        # The options field is optional.
         is_valid_ssh_key() {
-            grep -qE '^(ecdsa-sha2-nistp(256|384|521)|ssh-(ed25519|rsa)) ' <<<"$1"
+            grep -qE '^([^[:space:]]+[[:space:]]+)?(ecdsa|rsa|ssh|sk-ecdsa|sk-ssh)-' <<<"$1"
         }
 
         [ -n "$2" ] || ssh_key_error_and_exit "Need value for $1"
