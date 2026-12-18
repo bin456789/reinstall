@@ -3203,8 +3203,6 @@ create_part() {
         part_size="$((size_bytes / 1024 / 1024 + 200))MiB"
 
         apk add ntfs-3g-progs
-        # 虽然ntfs3不需要fuse，但wimmount需要，所以还是要保留
-        modprobe fuse ntfs3
         if is_efi; then
             # efi
             parted /dev/$xda -s -- \
@@ -4632,11 +4630,12 @@ modify_os_on_disk() {
                     is_windows() { true; }
                     # 重新挂载为读写、忽略大小写
                     umount /os
-                    if ! { mount -t ntfs3 -o nocase,rw /dev/$part /os &&
+                    if ! { mount_ntfs /dev/$part /os &&
                         mount | grep -w 'on /os type' | grep -wq rw; }; then
                         # 显示警告
                         warn "Can't normally mount windows partition /dev/$part as rw."
-                        dmesg | grep -F "ntfs3($part):" || true
+                        # 同时匹配 ntfs, ntfs-3g, ntfs3
+                        dmesg | grep -F ntfs | grep -F "$part" || true
                         # 有可能 fallback 挂载成 ro, 因此先取消挂载
                         if mount | grep -wq 'on /os type'; then
                             umount /os
@@ -4645,7 +4644,7 @@ modify_os_on_disk() {
                         apk add ntfs-3g-progs
                         ntfsfix /dev/$part
                         apk del ntfs-3g-progs
-                        mount -t ntfs3 -o nocase,rw,force /dev/$part /os
+                        mount_ntfs /dev/$part /os
                     fi
                     # 获取版本号，其他地方会用到
                     get_windows_version_from_windows_drive /os
@@ -6561,6 +6560,18 @@ resize_after_install_cloud_image() {
     fi
 }
 
+mount_ntfs() {
+    local dev=$1
+    local mnt=$2
+
+    mkdir -p "$mnt"
+
+    # -i 防止使用 ntfs-3g 附带的 mount.ntfs
+    # -o rw 防止 fallback 成只读
+    # ntfs3 驱动支持 -o force, ntfs 驱动不支持
+    mount -i -t ntfs -o rw,nocase "$dev" "$mnt"
+}
+
 mount_part_basic_layout() {
     local os_dir=$1
     local efi_dir=$2
@@ -6587,25 +6598,28 @@ mount_part_basic_layout() {
 mount_part_for_iso_installer() {
     info "Mount part for iso installer"
 
-    if [ "$distro" = windows ]; then
-        mount_args="-t ntfs3 -o nocase"
-    else
-        mount_args=
-    fi
-
     # 注意 busybox mount 不支持 -m 自动创建挂载点
 
     # 挂载主分区
     mkdir -p /os
-    mount $mount_args "/dev/$(xda os)" /os
+    if [ "$distro" = windows ]; then
+        mount_ntfs "/dev/$(xda os)" /os
+    else
+        mount "/dev/$(xda os)" /os
+    fi
 
     # 挂载其他分区
     if is_efi; then
         mkdir -p /os/boot/efi
         mount "/dev/$(xda efi)" /os/boot/efi
     fi
+
     mkdir -p /os/installer
-    mount $mount_args "/dev/$(xda installer)" /os/installer
+    if [ "$distro" = windows ]; then
+        mount_ntfs "/dev/$(xda installer)" /os/installer
+    else
+        mount "/dev/$(xda installer)" /os/installer
+    fi
 }
 
 get_dns_list_for_win() {
@@ -6995,6 +7009,7 @@ install_windows() {
     . <(wget -O- $confhome/windows-driver-utils.sh)
 
     apk add wimlib
+    modprobe fuse
 
     download $iso /os/windows.iso
     mount -o ro /os/windows.iso /iso
