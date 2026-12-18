@@ -6921,13 +6921,13 @@ get_windows_arch_from_windows_drive() {
 }
 
 get_intel_download_url() {
-    local id=$1
+    local page=$1
     local file_regex=$2
 
     if is_in_china; then
-        local url=https://www.intel.cn/content/www/cn/zh/download/$id.html
+        local url=https://www.intel.cn/content/www/cn/zh/download/$page
     else
-        local url=https://www.intel.com/content/www/us/en/download/$id.html
+        local url=https://www.intel.com/content/www/us/en/download/$page
     fi
 
     # 将双引号替换成换行符，使每个链接占一行
@@ -6949,6 +6949,33 @@ apk_add_from_edge() {
 
 apk_del_edge() {
     apk del edge
+}
+
+is_zip_or_exe() {
+    local file=$1
+    local magic
+
+    [ -f "$file" ] || return 1
+
+    magic=$(head -c 2 "$file" | od -An -tx1 | tr -d ' \n' | tr 'A-F' 'a-f')
+    [ "$magic" = 504b ] || [ "$magic" = 4d5a ]
+}
+
+download_from_intel() {
+    local url=$1
+    local file=$2
+
+    # 注意 intel 禁止了 aria2 ua
+    # 2026-12 之前，下载页面使用了 aws waf，要用浏览器通过 js 获取 aws-waf-token cookie 才能下载
+
+    rm -f "$file"
+    if ! { download "$url" "$file" true true && is_zip_or_exe "$file"; }; then
+        rm -f "$file"
+        info "Fallback to browser download"
+        if ! { download_via_browser "$url" "$file" && is_zip_or_exe "$file"; }; then
+            error_and_exit "Downloaded file failed: $url"
+        fi
+    fi
 }
 
 download_from_fedorapeople() {
@@ -7519,45 +7546,62 @@ install_windows() {
                 # 25.0 比 24.5 只更新了 ProSet 软件，驱动相同
                 # 25.0 有部分文件是 sha256 签名
                 # 24.3 全部文件是 sha1 签名
+
+                # 24.3
                 # https://web.archive.org/web/20250405130938/https://www.intel.com/content/www/us/en/download/15590/29323/intel-network-adapter-driver-for-windows-7-final-release.html
+
+                # 25.0
+                # https://www.intel.com/content/www/us/en/download/15590/intel-network-adapter-driver-for-windows-7-final-release.html
                 echo https://downloadmirror.intel.com/18713/eng/prowin${arch_intel}legacy.exe
                 ;;
-            '8' | '8.1')
-                # 之前有 Intel® Network Adapter Driver for Windows 8* - Final Release ，版本 22.7.1
-                # 但已被删除，原因不明
+            '8' | '8.1' | '2012' | '2012 r2')
+                # Intel® Network Adapter Driver for Windows 8* - Final Release ，版本 22.7.1
                 # https://web.archive.org/web/20250501043104/https://www.intel.com/content/www/us/en/download/16765/intel-network-adapter-driver-for-windows-8-final-release.html
-                # 27.8 有 NDIS63 文件夹，意味着支持 Windows 8
-                # 27.8 相比 22.7.1，可能有些老设备不支持了，但我们不管了
-                echo https://downloadmirror.intel.com/764813/Wired_driver_27.8_${arch_intel}.zip
-                ;;
-            '2012' | '2012 r2')
-                echo https://downloadmirror.intel.com/772074/Wired_driver_28.0_${arch_intel}.zip
+
+                # Intel® Network Adapter Driver for Windows 8.1* ，版本 27.8
+                # https://web.archive.org/web/20261109160707/https://www.intel.com/content/www/us/en/download/17479/intel-network-adapter-driver-for-windows-8-1.html
+
+                # 27.8 28.0 都有 NDIS63 文件夹，意味着支持 Windows 8/2012
+                case "${arch_intel}" in
+                32)
+                    # 27.8
+                    # https://web.archive.org/web/20261109160707/https://www.intel.com/content/www/us/en/download/17479/intel-network-adapter-driver-for-windows-8-1.html
+                    echo https://web.archive.org/web/20240702120535if_/https://downloadmirror.intel.com/764813/Wired_driver_27.8_32.zip
+                    ;;
+                x64)
+                    # 28.0
+                    # https://www.intel.com/content/www/us/en/download/16789/intel-network-adapter-driver-for-windows-server-2012.html
+                    # https://www.intel.com/content/www/us/en/download/17480/intel-network-adapter-driver-for-windows-server-2012-r2.html
+                    echo https://downloadmirror.intel.com/772074/Wired_driver_28.0_x64.zip
+                    ;;
+                esac
                 ;;
             # 2016 2019 2022 2025 win10 win11
             *) case "${arch_intel}" in
                 32)
-                    echo https://downloadmirror.intel.com/849483/Wired_driver_30.0.1_${arch_intel}.zip
+                    # 30.0.1
+                    # https://www.intel.com/content/www/us/en/download/18293/849483/intel-network-adapter-driver-for-windows-10.html
+                    echo https://downloadmirror.intel.com/849483/Wired_driver_30.0.1_32.zip
                     ;;
                 x64)
-                    id=$(
+                    local page
+                    page=$(
                         case "$product_ver" in
-                        10) echo 18293 ;;
-                        11) echo 727998 ;;
-                        2016) echo 18737 ;;
-                        2019) echo 19372 ;;
-                        2022) echo 706171 ;;
-                        2025) echo 838943 ;;
+                        10) echo 18293/intel-network-adapter-driver-for-windows-10.html ;;
+                        11) echo 727998/intel-network-adapter-driver-for-microsoft-windows-11.html ;;
+                        2016) echo 18737/intel-network-adapter-driver-for-windows-server-2016.html ;;
+                        2019) echo 19372/intel-network-adapter-driver-for-windows-server-2019.html ;;
+                        2022) echo 706171/intel-network-adapter-driver-for-windows-server-2022.html ;;
+                        2025) echo 838943/intel-network-adapter-driver-for-windows-server-2025.html ;;
                         esac
                     )
-                    get_intel_download_url "$id" "(Wired_driver|prowin).*${arch_intel}(legacy)?\.(zip|exe)"
+                    get_intel_download_url "$page" "Wired_driver_[0-9\.]+_x64\.zip"
                     ;;
                 esac ;;
             esac
         )
 
-        # 注意 intel 禁止了 aria2 下载
-        # 还使用了 aws waf，要用浏览器通过 js 获取 aws-waf-token cookie 才能下载
-        download_via_browser "$url" $drv/intel.zip
+        download_from_intel "$url" $drv/intel.zip
 
         # inf 可能是 UTF-16 LE？因此用 rg 搜索
         # 用 busybox unzip 解压 win10 驱动时，路径和文件名会粘在一起
@@ -8475,7 +8519,7 @@ EOF
     add_driver_vmd() {
         info "Add drivers: VMD"
 
-        local id=
+        local page=
         for d in /sys/bus/pci/devices/*; do
             if [ "$(cat "$d/vendor" 2>/dev/null)" = "0x8086" ] &&
                 device=$(sed 's/^0x//' "$d/device" 2>/dev/null); then
@@ -8483,7 +8527,7 @@ EOF
                 # v21
                 if [ "$build_ver" -ge 19041 ] &&
                     [ "$device" = "b06f" ]; then
-                    id=920456
+                    page=920456/intel-rapid-storage-technology-driver-installation-software-for-intel-core-ultra-series-3-platforms.html
                     break
 
                 # v20
@@ -8492,7 +8536,7 @@ EOF
                         [ "$device" = "a77f" ] ||
                         [ "$device" = "7d0b" ] ||
                         [ "$device" = "ad0b" ]; }; then
-                    id=849936
+                    page=849936/intel-rapid-storage-technology-driver-installation-software-with-intel-optane-memory-12th-to-15th-gen-platforms.html
                     break
 
                 # v19
@@ -8500,18 +8544,17 @@ EOF
                     { [ "$device" = "9a0b" ] ||
                         [ "$device" = "467f" ] ||
                         [ "$device" = "a77f" ]; }; then
-                    id=849933
+                    page=849933/intel-rapid-storage-technology-driver-installation-software-with-intel-optane-memory-12th-to-13th-gen-platforms.html
                     break
                 fi
             fi
         done
 
-        if [ -n "$id" ]; then
+        if [ -n "$page" ]; then
             local url
-            url=$(get_intel_download_url "$id" "SetupRST\.exe")
+            url=$(get_intel_download_url "$page" "SetupRST\.exe")
+            download_from_intel $url $drv/SetupRST.exe
 
-            # 注意 intel 禁止了 aria2 下载
-            download_via_browser $url $drv/SetupRST.exe
             apk add 7zip
             7z x $drv/SetupRST.exe -o$drv/SetupRST -i!.text
             7z x $drv/SetupRST/.text -o$drv/vmd
