@@ -1658,7 +1658,7 @@ setos() {
                 mirror=$boot_mirror
             fi
         else
-            boot_mirror=http://dl-cdn.alpinelinux.org/alpine/v$releasever
+            boot_mirror=http://cdn.alpinelinux.org/v$releasever
             mirror=$boot_mirror
         fi
         set_osvar vmlinuz "$boot_mirror/releases/$basearch/netboot/vmlinuz-$flavour"
@@ -3672,7 +3672,7 @@ download_and_extract_apk() {
     local extract_dir=$3
 
     install_pkg tar xz
-    is_in_china && mirror=http://$cn_mirror/alpine || mirror=https://dl-cdn.alpinelinux.org/alpine
+    is_in_china && mirror=http://$cn_mirror/alpine || mirror=https://cdn.alpinelinux.org
     # 自定义镜像可能没有 alpine 源（如北大），回退南京
     if [ -n "$mirror_custom" ] && [ "$mirror" = "http://$cn_mirror/alpine" ] &&
         ! is_url_alive "$mirror/v$alpine_ver/main/$basearch/APKINDEX.tar.gz"; then
