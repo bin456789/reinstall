@@ -135,13 +135,18 @@ endlocal & set "DiskIndex=%DiskIndex%"
 rem pe 下没有 mountvol
 
 rem 判断 efi 还是 bios
+rem 实测 win7 注册表没有 PEFirmwareType
+rem 因此不能使用此方法
 rem https://learn.microsoft.com/windows-hardware/manufacture/desktop/boot-to-uefi-mode-or-legacy-bios-mode
-wpeutil UpdateBootInfo
-reg query HKLM\System\CurrentControlSet\Control /v PEFirmwareType | find "0x2" && (
-    set BootType=efi
-) || (
-    set BootType=bios
-)
+rem wpeutil UpdateBootInfo
+rem reg query HKLM\System\CurrentControlSet\Control /v PEFirmwareType | find "0x2" && (
+rem     set BootType=efi
+rem ) || (
+rem     set BootType=bios
+rem )
+
+rem 这个变量会被 trans.sh 修改为 efi 或 bios
+set BootType=@BootType@
 
 rem 这个变量会被 trans.sh 修改
 set is4kn=0

@@ -8732,7 +8732,10 @@ EOF
     winpeshl_ini=$(get_path_in_correct_case /wim/Windows/System32/winpeshl.ini)
 
     download $confhome/windows-setup.bat $startnet_cmd
-    sed -i "s/@installer_part_label@/$INSTALLER_PART_LABEL/gi" $startnet_cmd
+    sed -i \
+        -e "s/@installer_part_label@/$INSTALLER_PART_LABEL/gi" \
+        -e "s/@BootType@/$(is_efi && echo efi || echo bios)/gi" \
+        $startnet_cmd
 
     # dism 手动释放镜像时用
     # sed -i "s|@image_name@|$image_name|" "$startnet.cmd"
