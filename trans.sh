@@ -7954,7 +7954,7 @@ EOF
             if download_from_fedorapeople "$checksum" "$drv/virtio/checksum" $can_use_cn_mirror $grace >/dev/null &&
                 grep -Eo -m1 'virtio-win-[0-9][^[:space:]]+\.noarch\.rpm' "$drv/virtio/checksum" |
                 sed -E 's,^virtio-win-(.*)\.noarch\.rpm$,archive-virtio/virtio-win-\1,' |
-                    grep .; then
+                grep .; then
                 ret=0
             fi
             rm -f "$drv/virtio/checksum"
@@ -7963,16 +7963,19 @@ EOF
 
         case "$nt_ver" in
         6.0 | 6.1)
-            if $support_sha256; then
-                if is_xda_non_standard_virtio_scsi; then
-                    dir=archive-virtio/virtio-win-0.1.187-1 # 甲骨文
+            # vista|w7|2k8|2k8R2
+            if is_xda_non_standard_virtio_scsi; then
+                # 甲骨文
+                if $support_sha256; then
+                    dir=archive-virtio/virtio-win-0.1.187-1
                 else
-                    dir=stable-virtio
+                    dir=archive-virtio/virtio-win-0.1.173-9
                 fi
             else
-                dir=archive-virtio/virtio-win-0.1.173-9
+                # 非甲骨文
+                dir=stable-virtio # sha1
             fi
-            ;;                                                # vista|w7|2k8|2k8R2
+            ;;
         6.2 | 6.3) dir=archive-virtio/virtio-win-0.1.215-2 ;; # w8|w8.1|2k12|2k12R2
         *) dir=stable-virtio ;;
         esac
