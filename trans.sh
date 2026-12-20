@@ -7555,26 +7555,28 @@ install_windows() {
                 echo https://downloadmirror.intel.com/18713/eng/prowin${arch_intel}legacy.exe
                 ;;
             '8' | '8.1' | '2012' | '2012 r2')
-                # Intel® Network Adapter Driver for Windows 8* - Final Release ，版本 22.7.1
+                # 22.7.1
+                # Intel® Network Adapter Driver for Windows 8* - Final Release
                 # https://web.archive.org/web/20250501043104/https://www.intel.com/content/www/us/en/download/16765/intel-network-adapter-driver-for-windows-8-final-release.html
 
-                # Intel® Network Adapter Driver for Windows 8.1* ，版本 27.8
+                # 27.8
+                # Intel® Network Adapter Driver for Windows 8.1*
                 # https://web.archive.org/web/20261109160707/https://www.intel.com/content/www/us/en/download/17479/intel-network-adapter-driver-for-windows-8-1.html
 
-                # 27.8 28.0 都有 NDIS63 文件夹，意味着支持 Windows 8/2012
-                case "${arch_intel}" in
-                32)
-                    # 27.8
-                    # https://web.archive.org/web/20261109160707/https://www.intel.com/content/www/us/en/download/17479/intel-network-adapter-driver-for-windows-8-1.html
-                    echo https://web.archive.org/web/20240702120535if_/https://downloadmirror.intel.com/764813/Wired_driver_27.8_32.zip
-                    ;;
-                x64)
-                    # 28.0
-                    # https://www.intel.com/content/www/us/en/download/16789/intel-network-adapter-driver-for-windows-server-2012.html
-                    # https://www.intel.com/content/www/us/en/download/17480/intel-network-adapter-driver-for-windows-server-2012-r2.html
-                    echo https://downloadmirror.intel.com/772074/Wired_driver_28.0_x64.zip
-                    ;;
-                esac
+                # 28.0
+                # Intel® Network Adapter Driver for Windows Server 2012*
+                # https://www.intel.com/content/www/us/en/download/16789/intel-network-adapter-driver-for-windows-server-2012.html
+
+                # 28.0
+                # Intel® Network Adapter Driver for Windows Server 2012 R2*
+                # https://www.intel.com/content/www/us/en/download/17480/intel-network-adapter-driver-for-windows-server-2012-r2.html
+
+                # 27.8 和 28.0 的 NDIS64 文件夹，inf 硬件 id 相同，32 位也是
+                # 因此 28.0 可完全取代 27.8
+
+                # 这里使用 win10 的 28.0 链接，文件和 2012/R2 的相同，而且有 32 位版本
+                # https://www.intel.com/content/www/us/en/download/18293/772070/intel-network-adapter-driver-for-windows-10.html
+                echo https://downloadmirror.intel.com/772070/Wired_driver_28.0_${arch_intel}.zip
                 ;;
             # 2016 2019 2022 2025 win10 win11
             *) case "${arch_intel}" in
