@@ -365,7 +365,7 @@ test_internet() {
         ipv6_dst1=$ipv6_dns1
         ipv6_dst2=$ipv6_dns2
     else
-        # 这些都是用 cf cdn 且开通了国内 cdn 节点
+        # 这些都是用 cf cdn 且都有 ipv6 且开通了国内 cdn 节点
         ipv4_dst1=https://www.qualcomm.cn/
         ipv4_dst2=https://www.autodesk.com.cn/
         ipv6_dst1=https://www.qualcomm.cn/

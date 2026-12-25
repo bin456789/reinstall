@@ -187,12 +187,12 @@ show_dd_tips() {
 show_fnos_tips() {
     warn false '********** 提醒 Info **********'
     warn false '用户名/密码/公钥仅用于安装时登录 SSH 查看日志/救砖，不会应用到新系统。'
-    warn false '安装完成后，你需要尽快到 http://IP:5666 配置账号密码。'
-    warn false '安装完成后，SSH 服务不会开启，你需要到 http://IP:5666 自行开启。'
+    warn false '安装完成后，任何人都可以访问网页面板 http://IP:5666，因此你需要尽快访问它初始化账号密码。'
+    warn false '安装完成后，SSH 服务不会自动开启，你可到网页面板自行开启。'
     warn false
     warn false 'The Username/Password/Public Key is only for SSH login to view logs or rescue the system during installation, it will not be applied to the new system.'
-    warn false 'After installation, you need to config the username and password on http://IP:5666 as soon as possible.'
-    warn false 'After installation, SSH Service is disabled. You need to enable it from http://IP:5666.'
+    warn false 'After installation, anyone can access the web panel at http://IP:5666, so you need to visit it to initialize the username and password as soon as possible.'
+    warn false 'After installation, SSH Service will not be automatically enabled. You can enable it from the web panel.'
     warn false '**********************************'
 }
 
@@ -241,7 +241,8 @@ is_in_china() {
 
     if [ -z "$_loc" ]; then
         # www.cloudflare.com/dash.cloudflare.com 国内访问的是美国服务器，而且部分地区被墙
-        # 以下这些都是用 cf cdn 且开通了国内 cdn 节点
+        # 这些都是用 cf cdn 且都有 ipv6 且开通了国内 cdn 节点
+        # initrd-network.sh 里面也有一份，注意一起修改
         # www.visa.com.cn
         # www.garmin.com.cn
         # www.prologis.cn
@@ -1397,11 +1398,11 @@ get_windows_iso_link() {
 
         curl -L "$page_url" | tr -d '\n' | # 合成一行
             if [[ "$page_url" =~ massgrave.dev ]]; then
-                sed -e 's,<a ,\n<a ,g' -e 's,</a>,</a>\n,g' |         # 使每个 <a></a> 占一行
+                sed -e 's,<a ,\n<a ,g' -e 's,</a>,</a>\n,g' | # 使每个 <a></a> 占一行
                     grep -Ei '\.(iso|img)</a>$' |                     # 找出是 iso 或 img 的行
                     sed -E 's,<a href="?([^" ]+)"?.+>(.+)</a>,\2 \1,' # 提取文件名和链接
             else
-                sed -e 's,<td><strong>,\n<td><strong>,g' -e 's,</a>,</a>\n,g' |   # 使每个镜像占一行
+                sed -e 's,<td><strong>,\n<td><strong>,g' -e 's,</a>,</a>\n,g' | # 使每个镜像占一行
                     grep -Ei '\.(iso|img)</strong>' |                             # 找出是 iso 或 img 的行
                     sed -E 's,<td><strong>([^<]+).+<a href="?([^" ]+)"?.+,\1 \2,' # 提取文件名和链接
             fi |
@@ -2143,7 +2144,8 @@ The current machine is $basearch, but it seems the ISO is for $iso_arch. Continu
         # raw 包含 vhd
         test_url $img 'raw raw.gzip raw.xz raw.zstd raw.tar.gzip raw.tar.xz raw.tar.zstd qemu' img_type
 
-        if is_efi; then
+        # 检测 raw 镜像是否有 efi 分区签名
+        if is_efi && [ "$img_type" = raw ]; then
             install_pkg hexdump
 
             # openwrt 镜像 efi part type 不是 esp
@@ -2306,6 +2308,8 @@ Continue with DD?
                 almalinux) img=$ci_mirror/AlmaLinux-$releasever-GenericCloud-latest.$elarch.qcow2 ;;
                 rocky) img=$ci_mirror/Rocky-$releasever-GenericCloud-Base.latest.$elarch.qcow2 ;;
                 fedora)
+                    # https://d2lzkl7pfhq30w.cloudfront.net/pub/fedora/imagelist-fedora
+
                     # 不加 / 会跳转到 https://dl.fedoraproject.org，纯 ipv6 无法访问
                     # curl -L -6 https://d2lzkl7pfhq30w.cloudfront.net/pub/fedora/linux/releases/42/Cloud/x86_64/images
                     # curl -L -6 https://d2lzkl7pfhq30w.cloudfront.net/pub/fedora/linux/releases/42/Cloud/x86_64/images/
@@ -2448,6 +2452,12 @@ Continue with DD?
     }
 
     setos_openeuler() {
+        is_lts() {
+            IFS=. read -r major minor <<<"$releasever"
+            ((major % $([ "$major" -le 24 ] && echo 2 || echo 4) == 0)) &&
+                [ "$minor" = 03 ]
+        }
+
         if is_in_china; then
             mirror=https://repo.openeuler.openatom.cn
         else
@@ -2456,8 +2466,12 @@ Continue with DD?
         if is_use_cloud_image; then
             # ci
             if [ -z "$img" ]; then
-                name=$(curl -L "$mirror/" | grep -oE "openEuler-$releasever(-LTS)?(-SP[0-9])?" |
-                    sort -uV | tail -1 | grep .)
+                if is_lts; then
+                    name=$(curl -L "$mirror/" | grep -oE "openEuler-$releasever-LTS(-SP[0-9])?" |
+                        sort -uV | tail -1 | grep .)
+                else
+                    name="openEuler-$releasever"
+                fi
                 img=$mirror/$name/virtual_machine_img/$basearch/$name-$basearch.qcow2.xz
             fi
             set_osvar img "$img"
@@ -4703,8 +4717,8 @@ build_ip_cmdline() {
     # 只覆盖用户提供的地址族，避免 IPv4-only 时把 IPv6 默认值清空
     if [ -n "$dns" ]; then
         local dns_v4 dns_v6
-        dns_v4=$(for s in $dns; do case "$s" in *:*) ;; *) echo "$s";; esac; done)
-        dns_v6=$(for s in $dns; do case "$s" in *:*) echo "$s";; esac; done)
+        dns_v4=$(for s in $dns; do case "$s" in *:*) ;; *) echo "$s" ;; esac; done)
+        dns_v6=$(for s in $dns; do case "$s" in *:*) echo "$s" ;; esac; done)
         if [ -n "$dns_v4" ]; then
             ipv4_dns1=$(echo "$dns_v4" | sed -n 1p)
             ipv4_dns2=$(echo "$dns_v4" | sed -n 2p)
@@ -5391,9 +5405,10 @@ target-disk:
 EOF
 
     cat <<EOF |
-ci                 debian ubuntu centos almalinux rocky fedora redhat oracle anolis opencloudos openeuler opensuse
-img:               debian ubuntu centos almalinux rocky fedora redhat oracle anolis opencloudos openeuler opensuse
-installer          debian ubuntu centos almalinux rocky fedora kali
+installer          debian ubuntu centos almalinux rocky fedora kali arch gentoo aosc nixos fnos fygoos alpine
+ci                 debian ubuntu centos almalinux rocky fedora redhat oracle anolis opencloudos openeuler opensuse arch gentoo
+img:               debian ubuntu centos almalinux rocky fedora redhat oracle anolis opencloudos openeuler opensuse arch gentoo aosc
+iso:               ubuntu fnos fygoos
 no-cloud-kernel    debian ubuntu kali alpine opensuse
 minimal            ubuntu
 EOF
@@ -5463,7 +5478,7 @@ get_long_opts() {
         dd)
             get_long_opts_dd
             ;;
-        netboot.xyz | talos)
+        netboot.xyz | talos | reset)
             ;;
         '')
             # 如果未指定发行版，则获取所有
@@ -5494,7 +5509,8 @@ get_long_opts() {
 # windows 环境下的额外初始化
 if is_in_windows; then
     # win系统盘
-    c=$(echo $SYSTEMDRIVE | cut -c1)
+    C=$(cut -d: -f1 <<<"$SYSTEMDRIVE")
+    c=$(cut -d: -f1 <<<"$SYSTEMDRIVE" | to_lower)
 
     # 64位系统 + 32位cmd/cygwin，需要添加 PATH，否则找不到64位系统程序，例如bcdedit
     sysnative=$(cygpath -u $WINDIR\\Sysnative)
@@ -5588,6 +5604,17 @@ while true; do
     esac
 done
 
+# 第二遍扫描
+# 限定为 distro 参数
+if ! OPTS2_STR=$(
+    # reinstall.sh: unrecognized option: --ssh-key     # busybox getopt
+    # reinstall.sh: unrecognized option '--ssh-key'    # gnu getopt
+    getopt -n $0 -o "h,x" --long "$(get_long_opts "$distro")" -- "${OPTS2_ARR[@]}" \
+        2> >(sed "s/unrecognized option/invalid option for $distro/" >&2)
+); then
+    exit 1
+fi
+
 # 初始化重要变量
 # wmic 随时会用到
 # wmic 需要下载 wmic.ps1，需要从 confhome 得到，要先将 confhome 改成国内
@@ -5607,15 +5634,6 @@ fi
 
 # 安装必备组件
 install_pkg curl grep
-
-# 第二遍扫描
-# 根据 distro 处理参数
-if ! OPTS2_STR=$(
-    getopt -n $0 -o "h,x" --long "$(get_long_opts "$distro")" -- "${OPTS2_ARR[@]}" \
-        2> >(sed "s/unrecognized option:/invalid option for $distro:/" >&2)
-); then
-    exit 1
-fi
 
 eval set -- "$OPTS2_STR"
 # shellcheck disable=SC2034

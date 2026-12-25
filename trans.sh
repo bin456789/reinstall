@@ -2411,7 +2411,10 @@ apply_user_dns_for_dhcp_client() {
             # 镜像自带静态 DNS 时，以用户指定的值为准
             sed -i "s/^static domain_name_servers=.*/static domain_name_servers=$user_dns/" "$os_dir/etc/dhcpcd.conf"
         else
-            { echo "static domain_name_servers=$user_dns"; cat "$os_dir/etc/dhcpcd.conf"; } >"$os_dir/etc/dhcpcd.conf.new" &&
+            {
+                echo "static domain_name_servers=$user_dns"
+                cat "$os_dir/etc/dhcpcd.conf"
+            } >"$os_dir/etc/dhcpcd.conf.new" &&
                 mv "$os_dir/etc/dhcpcd.conf.new" "$os_dir/etc/dhcpcd.conf"
         fi
     fi
@@ -2423,7 +2426,10 @@ apply_user_dns_for_dhcp_client() {
             # 镜像自带 supersede 时，以用户指定的值为准
             sed -i "s/^supersede domain-name-servers .*/supersede domain-name-servers $dns_comma;/" "$os_dir/etc/dhcp/dhclient.conf"
         else
-            { echo "supersede domain-name-servers $dns_comma;"; cat "$os_dir/etc/dhcp/dhclient.conf"; } >"$os_dir/etc/dhcp/dhclient.conf.new" &&
+            {
+                echo "supersede domain-name-servers $dns_comma;"
+                cat "$os_dir/etc/dhcp/dhclient.conf"
+            } >"$os_dir/etc/dhcp/dhclient.conf.new" &&
                 mv "$os_dir/etc/dhcp/dhclient.conf.new" "$os_dir/etc/dhcp/dhclient.conf"
         fi
     fi
@@ -2871,10 +2877,11 @@ EOF
         cat -n net.cfg
 
         # cloud-init 渲染 networkd 配置时，系统要有 systemd-network 用户，不然会报错
-        # 加 || true 防止第二次运行报错
-        useradd --system systemd-network || true
+        if ! grep -q '^systemd-network:' /etc/passwd; then
+            useradd --system systemd-network
+        fi
         cloud-init devel net-convert -p net.cfg -k yaml -d out -D alpine -O networkd
-        userdel -r systemd-network
+        userdel systemd-network
 
         # 注意名字是 10-cloud-init-eth*.network，fix-eth-name.sh 会此文件名查找配置文件
         cp out/etc/systemd/network/10-cloud-init-eth*.network $os_dir/etc/systemd/network/
@@ -6299,7 +6306,8 @@ EOF
     # 删除 installer 分区并扩容
     info "Delete installer partition"
     apk add parted
-    parted /dev/$xda -s -- rm 3
+    installer_part_id=$(xda installer | grep -Eo '[0-9]+$')
+    parted /dev/$xda -s -- rm "$installer_part_id"
     update_part
     resize_after_install_cloud_image
 
