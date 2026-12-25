@@ -1664,7 +1664,7 @@ install_alpine() {
     if $hack_lowram; then
         # 预先加载需要的模块
         if rc-service -q modloop status; then
-            modules="ext4 vfat nls_utf8 nls_cp437"
+            modules="ext4 vfat nls_ascii nls_utf8 nls_cp437"
             for mod in $modules; do
                 modprobe $mod
             done
