@@ -241,7 +241,7 @@ curl() {
     # 状态码会输出到 stdout，因此原本输出到 stdout 的内容要先保存到临时文件
     # 这样也能避免下载中断后重试，stdout 有重复的内容
     if is_curl_output_to_stdout "$@"; then
-        stdout_file=$(mktemp)
+        stdout_file=$(mktemp "$tmp/curl.XXXXXX")
         set -- "$@" -o "$stdout_file"
     fi
 
