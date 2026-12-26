@@ -205,8 +205,28 @@ show_url_in_args() {
     done
 }
 
+is_curl_output_to_stdout() {
+    local arg
+    for arg in "$@"; do
+        case "$arg" in
+        --*) ;;
+        -*[oO]) return 1 ;; # -o -O -Lo -LO
+        esac
+    done
+}
+
+# 以下是临时错误，其它例如 403 404 是永久错误，不需要重试
+is_http_code_retryable() {
+    case "$1" in
+    408 | 429 | 500 | 502 | 503 | 504) return 0 ;;
+    *) return 1 ;;
+    esac
+}
+
 curl() {
     is_have_cmd curl || install_pkg curl
+
+    local http_code stdout_file=
 
     # 显示 url
     show_url_in_args "$@" >&2
@@ -215,18 +235,39 @@ curl() {
     # 32位 cygwin 已停止更新，证书可能有问题，先添加 --insecure
     # centos 7 curl 不支持 --retry-connrefused --retry-all-errors
     # 因此手动 retry
+
+    # -f 遇到任何 http 错误，退出码都是 22，因此要用 -w 获取状态码，判断是否需要重试
+    # 不用 -D 获取，因为旧版 curl (7.58) 使用 -f 时，不会保存出错的响应头
+    # 状态码会输出到 stdout，因此原本输出到 stdout 的内容要先保存到临时文件
+    # 这样也能避免下载中断后重试，stdout 有重复的内容
+    if is_curl_output_to_stdout "$@"; then
+        stdout_file=$(mktemp)
+        set -- "$@" -o "$stdout_file"
+    fi
+
     for i in $(seq 5); do
-        if command curl --insecure --connect-timeout 10 -f "$@"; then
-            return
+        if http_code=$(command curl --insecure --connect-timeout 10 -f -w '%{http_code}' "$@"); then
+            ret=0
+            break
         else
             ret=$?
-            # 403 404 错误，或者达到重试次数
-            if [ $ret -eq 22 ] || [ $i -eq 5 ]; then
-                return $ret
+            # 403 404 等永久错误，或者达到重试次数
+            if { [ $ret -eq 22 ] && ! is_http_code_retryable "$http_code"; } || [ $i -eq 5 ]; then
+                break
             fi
-            sleep 1
+            # 1 2 4 8
+            sleep $((2 ** (i - 1)))
         fi
     done
+
+    if [ -n "$stdout_file" ]; then
+        if [ $ret -eq 0 ]; then
+            # 管道提前关闭时 cat 会出错，不能因此中断，否则临时文件会残留
+            cat "$stdout_file" || ret=$?
+        fi
+        rm -f "$stdout_file"
+    fi
+    return $ret
 }
 
 mask2cidr() {
