@@ -2255,7 +2255,10 @@ EOF
     show_nixos_config
 
     # 安装系统
-    nixos-install --root /os --no-root-passwd -j $threads
+    # 第一次运行 nixos-install 可能会报 Bus error 错误
+    # 第二次运行就正常了
+    set -- nixos-install --root /os --no-root-passwd -j "$threads"
+    "$@" || "$@"
 
     # 设置密码
     if ! is_need_set_ssh_keys; then
