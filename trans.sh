@@ -3753,6 +3753,14 @@ get_image_state() {
     fi
 }
 
+change_var_in_bat() {
+    local var_name=$1
+    local var_value=$2
+    local file=$3
+
+    sed -Ei "s|(set $var_name=)(.*)(\r?)$|\1$var_value\3|i" "$file"
+}
+
 modify_windows() {
     local os_dir=$1
     info "Modify Windows"
@@ -3789,7 +3797,9 @@ modify_windows() {
     # 3. 合并分区
     # 可能 unattend.xml 已经设置了ExtendOSPartition，不过运行resize没副作用
     download $confhome/windows-resize.bat $os_dir/windows-resize.bat
-    sed -i "s/@installer_part_label@/$INSTALLER_PART_LABEL/gi" $os_dir/windows-resize.bat
+    if [ "$distro" = windows ]; then
+        change_var_in_bat installer_part_label "$INSTALLER_PART_LABEL" $os_dir/windows-resize.bat
+    fi
     bats="$bats windows-resize.bat"
 
     # 4. 网络设置
