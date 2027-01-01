@@ -2260,6 +2260,9 @@ EOF
     set -- nixos-install --root /os --no-root-passwd -j "$threads"
     "$@" || "$@"
 
+    # 安装系统后多了一个没用的 /os/os 文件夹，删除它
+    rm -rf /os/os
+
     # 设置密码
     if ! is_need_set_ssh_keys; then
         printf '%s\n' "$username:$(get_password_linux_sha512)" | nixos-enter --root /os -- \
