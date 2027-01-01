@@ -1771,7 +1771,7 @@ install_alpine() {
             # 找到 features=" 开头的行，将最后的"改成 pci-hyperv"
             sed -i '/features="/s/"$/ pci-hyperv"/' /os/etc/mkinitfs/mkinitfs.conf
         fi
-        chroot /os mkinitfs -k "$(basename /os/lib/modules/*-*)"
+        chroot /os mkinitfs "$(basename /os/lib/modules/*-*)"
     fi
 
     # 安装到硬盘后才安装各种应用
@@ -9065,7 +9065,7 @@ set_max_sectors_kb_for_tencent_cloud_persist() {
             chroot $os_dir mkinitcpio -P
         # alpine
         elif is_have_cmd_on_disk $os_dir mkinitfs; then
-            chroot $os_dir mkinitfs
+            chroot $os_dir mkinitfs "$(basename $os_dir/lib/modules/*-*)"
         fi
 
         # swap off
