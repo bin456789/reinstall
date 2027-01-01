@@ -4653,18 +4653,9 @@ modify_os_on_disk() {
                     if ! { mount_ntfs /dev/$part /os &&
                         mount | grep -w 'on /os type' | grep -wq rw; }; then
                         # 显示警告
-                        warn "Can't normally mount windows partition /dev/$part as rw."
                         # 同时匹配 ntfs, ntfs-3g, ntfs3
                         dmesg | grep -F ntfs | grep -F "$part" || true
-                        # 有可能 fallback 挂载成 ro, 因此先取消挂载
-                        if mount | grep -wq 'on /os type'; then
-                            umount /os
-                        fi
-                        # 尝试修复并强制挂载
-                        apk add ntfs-3g-progs
-                        ntfsfix /dev/$part
-                        apk del ntfs-3g-progs
-                        mount_ntfs /dev/$part /os
+                        error_and_exit "Can't mount windows partition /dev/$part as rw."
                     fi
                     # 获取版本号，其他地方会用到
                     get_windows_version_from_windows_drive /os
